@@ -59,9 +59,27 @@ def job_public(job: RecognitionJob, *, include_user: bool = False) -> dict[str, 
     return data
 
 
-def _download_options(job: RecognitionJob) -> list[dict[str, str]]:
+def _download_options(job: RecognitionJob) -> list[dict[str, Any]]:
     if job.status != "succeeded":
         return []
+    if job.task_type == "pdf" or job.provider == "local":
+        summary = _loads(job.result_summary_json)
+        output_files = summary.get("output_files") or []
+        options: list[dict[str, Any]] = []
+        if len(output_files) > 1:
+            options.append({"format": "zip", "label": "全部结果打包 ZIP", "filename": "pdf-results.zip"})
+        for index, item in enumerate(output_files):
+            name = str(item.get("name") or f"output-{index + 1}.pdf")
+            options.append({
+                "format": f"file-{index}",
+                "label": name,
+                "filename": name,
+                "size": int(item.get("size") or 0),
+                "pageCount": int(item.get("pageCount") or 0),
+            })
+        if not options:
+            options.append({"format": "json", "label": "处理结果 JSON", "filename": "normalized.json"})
+        return options
     options = [
         {"format": "md", "label": "Markdown"},
         {"format": "json", "label": "结构化 JSON"},
@@ -69,5 +87,5 @@ def _download_options(job: RecognitionJob) -> list[dict[str, str]]:
         {"format": "zip", "label": "结果打包"},
     ]
     if job.provider == "mineru" and job.feature == "precise":
-        options.append({"format": "provider-zip", "label": "MinerU 原始 ZIP"})
+        options.append({"format": "provider-zip", "label": "MinerU ?? ZIP"})
     return options

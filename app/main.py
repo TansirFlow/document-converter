@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from .bootstrap import bootstrap_database, get_system_setting
 from .config import get_settings
 from .database import SessionLocal, init_database
-from .routers import account, admin, auth, catalog, jobs
+from .routers import account, admin, auth, catalog, jobs, pdf
 from .services.job_runner import get_job_runner
 
 logger = logging.getLogger("docflow")
@@ -99,6 +99,7 @@ def create_app() -> FastAPI:
     app.include_router(account.router)
     app.include_router(catalog.router)
     app.include_router(jobs.router)
+    app.include_router(pdf.router)
     app.include_router(admin.router)
 
     dist = Path(os.getenv("FRONTEND_DIST", str(Path(__file__).resolve().parent.parent / "frontend" / "dist")))

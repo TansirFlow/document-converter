@@ -1,4 +1,4 @@
-﻿# Local development / reference deployment. Copy to docker-compose.yml and configure .env from .env.example.
+# Local development / reference deployment. Copy to docker-compose.yml and configure .env from .env.example.
 services:
   docflow:
     build:

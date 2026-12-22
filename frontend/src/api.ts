@@ -1,5 +1,5 @@
 import type {
-  AccountOverview, AdminOverview, Job, JobResult, ProviderAdmin, ProviderDef, SiteInfo, User,
+  AccountOverview, AdminOverview, Job, JobResult, PdfInspectResult, ProviderAdmin, ProviderDef, SiteInfo, User,
 } from './types';
 
 export class ApiError extends Error {
@@ -87,8 +87,23 @@ export const jobsApi = {
   remove: (id: string) => api.delete<{ ok: boolean }>(`/api/jobs/${id}`),
 };
 
+export const pdfApi = {
+  inspect: (file: File) => {
+    const form = new FormData(); form.set('file', file);
+    return api.post<PdfInspectResult>('/api/pdf/inspect', form);
+  },
+  createJob: (operation: string, options: Record<string, unknown>, files: File[]) => {
+    const form = new FormData();
+    form.set('operation', operation);
+    form.set('options', JSON.stringify(options));
+    files.forEach((file) => form.append('files', file));
+    return api.post<{ job: Job }>('/api/pdf/jobs', form);
+  },
+};
+
 export const adminApi = {
   overview: () => api.get<AdminOverview>('/api/admin/overview'),
+  createUser: (payload: { email: string; name: string; password: string; role: 'user' | 'admin'; isActive: boolean }) => api.post<{ user: User }>('/api/admin/users', payload),
   users: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); });

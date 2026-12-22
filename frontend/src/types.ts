@@ -27,12 +27,12 @@ export interface ProviderDef {
   id: string; name: string; eyebrow: string; description: string; accent: string; enabled?: boolean; hasKey?: boolean; features: FeatureDef[];
 }
 export interface Job {
-  id: string; taskType: string; provider: 'mineru' | 'paddle'; feature: string; model: string; inputMode: 'upload' | 'url';
+  id: string; taskType: string; provider: 'mineru' | 'paddle' | 'local'; feature: string; model: string; inputMode: 'upload' | 'url';
   originalFilename?: string | null; sourceUrl?: string | null; fileSize: number; pageCount?: number | null;
   status: 'queued' | 'submitting' | 'processing' | 'succeeded' | 'failed' | 'cancelled';
   progress: number; progressMessage: string; errorMessage?: string | null; cancelRequested: boolean;
   createdAt: string; submittedAt?: string | null; completedAt?: string | null; durationMs?: number | null;
-  resultSummary: Record<string, unknown>; isActive: boolean; downloads: { format: string; label: string }[];
+  resultSummary: Record<string, unknown>; isActive: boolean; downloads: { format: string; label: string; filename?: string; size?: number; pageCount?: number }[];
   user?: { id: number; email: string; name: string };
 }
 export interface ResultArtifact { label: string; path: string; url: string; type: string; page?: number }
@@ -61,4 +61,11 @@ export interface AdminOverview {
   modelBreakdown: { provider: string; feature: string; model: string; status: string; count: number }[];
   timeline: { date: string; total: number; succeeded: number; failed: number }[];
   recentJobs: Job[]; recentUsers: (User & { jobCount: number })[];
+}
+
+export interface PdfPageInfo {
+  index: number; widthPt: number; heightPt: number; widthMm: number; heightMm: number; rotation: number;
+}
+export interface PdfInspectResult {
+  filename: string; size: number; pageCount: number; pages: PdfPageInfo[];
 }

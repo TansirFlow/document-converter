@@ -50,7 +50,7 @@ const userNav = [
   { to: '/app', end: true, label: '工作台', icon: <LayoutDashboard size={18} /> },
   { to: '/app/new', label: '新建识别', icon: <FilePlus2 size={18} /> },
   { to: '/app/jobs', label: '任务记录', icon: <FileClock size={18} /> },
-  { to: '/app/tools', label: 'PDF 工具箱', icon: <Scissors size={18} />, suffix: 'Soon' },
+  { to: '/app/tools', label: 'PDF 工具箱', icon: <Scissors size={18} /> },
   { to: '/app/account', label: '账户中心', icon: <UserRound size={18} /> },
 ];
 const adminNav = [
@@ -72,7 +72,7 @@ function AppShell() {
     <div className="app-shell">
       <aside className={`sidebar ${mobileOpen ? 'open' : ''}`}>
         <div className="sidebar__brand"><Logo /><button className="sidebar__close" onClick={() => setMobileOpen(false)}><X size={20} /></button></div>
-        <div className="sidebar__workspace"><span className="eyebrow">WORKSPACE</span><nav>{userNav.map((item) => <NavLink key={item.to} to={item.to} end={item.end} className={({ isActive }) => isActive ? 'active' : ''}>{item.icon}<span>{item.label}</span>{item.suffix && <em>{item.suffix}</em>}</NavLink>)}</nav></div>
+        <div className="sidebar__workspace"><span className="eyebrow">WORKSPACE</span><nav>{userNav.map((item) => <NavLink key={item.to} to={item.to} end={item.end} className={({ isActive }) => isActive ? 'active' : ''}>{item.icon}<span>{item.label}</span></NavLink>)}</nav></div>
         {user?.isAdmin && <div className="sidebar__workspace sidebar__workspace--admin"><span className="eyebrow"><Shield size={11} /> ADMIN</span><nav>{adminNav.map((item) => <NavLink key={item.to} to={item.to} end={item.end} className={({ isActive }) => isActive ? 'active' : ''}>{item.icon}<span>{item.label}</span><ChevronRight size={14} className="nav-chevron" /></NavLink>)}</nav></div>}
         <div className="sidebar__footer"><div className="sidebar-user"><span className="avatar avatar--warm">{user?.name.slice(0, 1).toUpperCase()}</span><div><strong>{user?.name}</strong><small>{user?.isAdmin ? '管理员' : '普通用户'}</small></div><button onClick={signOut} title="退出登录"><LogOut size={17} /></button></div><p>{site?.siteName || 'DocFlow'} · 私有文档工作台</p></div>
       </aside>

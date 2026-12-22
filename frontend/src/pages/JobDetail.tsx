@@ -8,7 +8,7 @@ import {
   ArrowLeft, Check, Clock3, Copy, Download, ExternalLink, FileJson2, FileText, Images, LoaderCircle, RotateCcw, Trash2, XCircle,
 } from 'lucide-react';
 import { jobsApi } from '../api';
-import { PageLoading, ProviderMark, StatusBadge, featureLabel, formatBytes, formatDate, formatDuration } from '../components/ui';
+import { PageLoading, ProviderMark, ProviderName, StatusBadge, featureLabel, formatBytes, formatDate, formatDuration } from '../components/ui';
 import type { Job, JobResult } from '../types';
 
 type Tab = 'preview' | 'pages' | 'json' | 'images';
@@ -30,7 +30,7 @@ export default function JobDetailPage() {
     try {
       const res = await jobsApi.get(id);
       setJob(res.job);
-      if (res.job.status === 'succeeded') {
+      if (res.job.status === 'succeeded' && res.job.taskType !== 'pdf') {
         const resultData = await jobsApi.result(id);
         setResult(resultData);
       }
@@ -103,7 +103,7 @@ export default function JobDetailPage() {
         {job.status === 'failed' && <div className="error-banner"><XCircle size={20} /><div><strong>任务未能完成</strong><p>{job.errorMessage || '供应商返回了未知错误'}</p></div></div>}
         {job.status === 'cancelled' && <div className="notice">该任务已取消，不会产生可下载结果。</div>}
         {job.status === 'succeeded' && (
-          <div className="success-banner"><Check size={19} /><div><strong>文档识别完成</strong><span>结果已保存在你的私有空间中，可预览或下载。</span></div></div>
+          <div className="success-banner"><Check size={19} /><div><strong>{job.taskType === 'pdf' ? 'PDF 处理完成' : '文档识别完成'}</strong><span>{job.taskType === 'pdf' ? '生成的文件已保存在私有空间，可立即下载。' : '结果已保存在你的私有空间中，可预览或下载。'}</span></div></div>
         )}
       </section>
 
@@ -111,11 +111,11 @@ export default function JobDetailPage() {
         <div className="panel job-info-panel">
           <div className="panel-title"><div><span className="eyebrow">METADATA</span><h2>任务信息</h2></div></div>
           <dl className="detail-list">
-            <div><dt>供应商</dt><dd><ProviderMark provider={job.provider} size="sm" /> {job.provider === 'mineru' ? 'MinerU' : 'PaddleOCR'}</dd></div>
-            <div><dt>识别模型</dt><dd>{job.model}</dd></div>
+            <div><dt>{job.taskType === 'pdf' ? '处理引擎' : '供应商'}</dt><dd><ProviderName provider={job.provider} /></dd></div>
+            <div><dt>{job.taskType === 'pdf' ? '处理类型' : '识别模型'}</dt><dd>{job.taskType === 'pdf' ? featureLabel(job.provider, job.feature) : job.model}</dd></div>
             <div><dt>输入方式</dt><dd>{job.inputMode === 'upload' ? '本地上传' : '远程 URL'}</dd></div>
             <div><dt>文件大小</dt><dd>{job.inputMode === 'upload' ? formatBytes(job.fileSize) : '由供应商读取'}</dd></div>
-            <div><dt>识别页数</dt><dd>{job.pageCount ? `${job.pageCount} 页` : '—'}</dd></div>
+            <div><dt>{job.taskType === 'pdf' ? '输出页数' : '识别页数'}</dt><dd>{job.pageCount ? `${job.pageCount} 页` : '—'}</dd></div>
             <div><dt>创建时间</dt><dd>{formatDate(job.createdAt)}</dd></div>
             <div><dt>完成时间</dt><dd>{formatDate(job.completedAt)}</dd></div>
             <div><dt>处理耗时</dt><dd>{formatDuration(job.durationMs)}</dd></div>
@@ -129,7 +129,7 @@ export default function JobDetailPage() {
               {job.downloads.map((item, index) => (
                 <a className={`download-card download-card--${index === 0 ? 'primary' : 'default'}`} href={`/api/jobs/${job.id}/download?format=${item.format}`} key={item.format}>
                   <span>{item.format === 'md' ? <FileText size={19} /> : item.format === 'json' ? <FileJson2 size={19} /> : <Download size={19} />}</span>
-                  <div><strong>{item.label}</strong><small>.{item.format === 'provider-zip' ? 'zip（原始）' : item.format}</small></div>
+                  <div><strong>{item.label}</strong><small>{item.filename ? `${item.pageCount ? `${item.pageCount} 页 · ` : ''}${formatBytes(item.size || 0)}` : `.${item.format === 'provider-zip' ? 'zip（原始）' : item.format}`}</small></div>
                 </a>
               ))}
             </div>
@@ -138,7 +138,26 @@ export default function JobDetailPage() {
         )}
       </section>
 
-      {job.status === 'succeeded' && result && (
+      {job.status === 'succeeded' && job.taskType === 'pdf' && (
+        <section className="panel pdf-result-panel">
+          <div className="panel-title"><div><span className="eyebrow">PDF OUTPUT</span><h2>PDF 处理结果</h2></div><span className="badge badge--success">已完成</span></div>
+          <div className="pdf-result-summary">
+            <div><strong>{String((job.resultSummary.output_count as number) || job.downloads.filter((d) => d.format.startsWith('file-')).length || 1)}</strong><small>输出文件</small></div>
+            <div><strong>{job.pageCount || '—'}</strong><small>输出页数</small></div>
+            <div><strong>{formatDuration(job.durationMs)}</strong><small>处理耗时</small></div>
+            <div><strong>{formatBytes(job.fileSize)}</strong><small>输入文件大小</small></div>
+          </div>
+          <div className="pdf-result-files">
+            {job.downloads.filter((d) => d.format.startsWith('file-')).map((item) => (
+              <a key={item.format} href={`/api/jobs/${job.id}/download?format=${item.format}`} className="pdf-result-file">
+                <span><FileText size={21} /></span><div><strong>{item.filename || item.label}</strong><small>{item.pageCount ? `${item.pageCount} 页 · ` : ''}{formatBytes(item.size || 0)}</small></div><Download size={18} />
+              </a>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {job.status === 'succeeded' && job.taskType !== 'pdf' && result && (
         <section className="panel result-panel">
           <div className="result-toolbar">
             <div><div className="eyebrow">RECOGNITION RESULT</div><h2>识别结果</h2></div>

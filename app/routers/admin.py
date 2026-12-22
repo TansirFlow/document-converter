@@ -17,8 +17,8 @@ from ..config import get_settings
 from ..database import get_db
 from ..deps import AuthContext, client_ip, require_admin
 from ..models import AuditLog, AuthSession, ProviderConfig, RecognitionJob, SystemSetting, User, utcnow
-from ..schemas import ProviderUpdateRequest, SystemSettingsRequest, TestProviderRequest, UserStatusRequest
-from ..security import decrypt_secret, encrypt_secret, iso_dt, mask_api_key_encrypted
+from ..schemas import AdminUserCreateRequest, ProviderUpdateRequest, SystemSettingsRequest, TestProviderRequest, UserStatusRequest
+from ..security import decrypt_secret, encrypt_secret, hash_password, iso_dt, mask_api_key_encrypted, validate_email, validate_password
 from ..serializers import job_public, user_public
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -150,15 +150,16 @@ def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depends(ge
         {"provider": key[0], "feature": key[1], "model": key[2], "status": key[3], "count": count}
         for key, count in provider_counter.most_common()
     ]
+    provider_names = {"mineru": "MinerU", "paddle": "PaddleOCR", "local": "PDF 工具箱"}
     provider_summary = [
         {
             "provider": provider,
-            "name": PROVIDER_CATALOG.get(provider, {}).get("name", provider),
+            "name": provider_names.get(provider, PROVIDER_CATALOG.get(provider, {}).get("name", provider)),
             "total": provider_total[provider],
             "succeeded": provider_success[provider],
             "successRate": round(provider_success[provider] * 100 / provider_total[provider], 1) if provider_total[provider] else 0,
         }
-        for provider in ("mineru", "paddle")
+        for provider in ("mineru", "paddle", "local")
     ]
     recent_jobs = db.scalars(select(RecognitionJob).order_by(RecognitionJob.created_at.desc()).limit(8)).all()
     recent_users = db.scalars(select(User).order_by(User.created_at.desc()).limit(6)).all()
@@ -207,6 +208,32 @@ def list_users(
         succeeded = db.scalar(select(func.count(RecognitionJob.id)).where(RecognitionJob.user_id == user.id, RecognitionJob.status == "succeeded")) or 0
         result.append({**user_public(user), "jobCount": int(job_count), "succeededCount": int(succeeded)})
     return {"total": int(total), "page": page, "pageSize": page_size, "items": result}
+
+
+@router.post("/users")
+def create_user(
+    payload: AdminUserCreateRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    try:
+        email = validate_email(payload.email)
+        validate_password(payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    name = payload.name.strip()
+    role = payload.role.strip().lower()
+    if role not in {"user", "admin"}:
+        raise HTTPException(status_code=400, detail="角色只能是普通用户或管理员")
+    if db.scalar(select(User.id).where(User.email == email)) is not None:
+        raise HTTPException(status_code=409, detail="该邮箱已存在")
+    user = User(email=email, name=name, password_hash=hash_password(payload.password), role=role, is_active=payload.is_active)
+    db.add(user)
+    db.flush()
+    _audit(db, ctx, request, "admin.user.create", "user", str(user.id), {"email": email, "role": role, "isActive": payload.is_active})
+    db.commit()
+    return {"user": user_public(user)}
 
 
 @router.patch("/users/{user_id}")

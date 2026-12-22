@@ -29,7 +29,7 @@ export default function AdminOverviewPage() {
         </section>
         <section className="panel">
           <div className="panel-title"><div><span className="eyebrow">PROVIDER MIX</span><h2>供应商分布</h2></div></div>
-          <div className="provider-stats">{data.providerSummary.map((p) => <div className="provider-stat" key={p.provider}><div className="provider-stat__top"><ProviderMark provider={p.provider} /><div><strong>{p.name}</strong><span>{p.total} 个任务 · 成功率 {p.successRate}%</span></div><b>{p.total}</b></div><div className="mini-bar"><i style={{ width: `${data.jobs.totalJobs ? p.total / data.jobs.totalJobs * 100 : 0}%`, background: p.provider === 'mineru' ? 'var(--coral)' : 'var(--blue)' }} /></div></div>)}</div>
+          <div className="provider-stats">{data.providerSummary.map((p) => <div className="provider-stat" key={p.provider}><div className="provider-stat__top"><ProviderMark provider={p.provider} /><div><strong>{p.name}</strong><span>{p.total} 个任务 · 成功率 {p.successRate}%</span></div><b>{p.total}</b></div><div className="mini-bar"><i style={{ width: `${data.jobs.totalJobs ? p.total / data.jobs.totalJobs * 100 : 0}%`, background: p.provider === 'mineru' ? 'var(--coral)' : p.provider === 'paddle' ? 'var(--blue)' : 'var(--gold)' }} /></div></div>)}</div>
           <div className="storage-line"><Database size={16} /><span>结果与上传文件占用</span><strong>{formatBytes(data.storageBytes)}</strong></div>
         </section>
       </div>

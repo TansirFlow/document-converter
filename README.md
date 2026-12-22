@@ -1,4 +1,4 @@
-﻿# 页流 DocFlow
+# 页流 DocFlow
 
 一个面向 PDF 与复杂文档的多供应商识别工作台：用户在统一界面中选择 **MinerU** 或 **PaddleOCR**，再选择具体的识别类型和模型，异步提交任务，并查看 / 下载 Markdown、结构化 JSON、纯文本与图片产物。
 
@@ -15,9 +15,14 @@
   - **PaddleOCR 文档解析**：`PP-StructureV3`、`PaddleOCR-VL-1.8`、`1.6`、`1.5` 与初代 VL，支持版面、公式、表格、图表、印章识别与 Markdown / JSON 输出。
   - **PaddleOCR 通用 OCR**：`PP-OCRv6`、`PP-OCRv5`、`PP-OCRv5-latin`，返回识别文本、置信度与可视化图片。
 - **统一任务系统**：异步提交、实时进度轮询、取消任务、失败原因、历史记录、分页 / 搜索 / 状态筛选、结果资源鉴权下载。
-- **管理后台**：站点数据总览、14 天任务趋势、供应商分布、模型调用统计、用户管理、全站任务、操作审计日志。
+- **管理后台**：站点数据总览、14 天任务趋势、供应商分布、模型调用统计、用户管理（可手动创建用户、设置角色与启停账户）、全站任务、操作审计日志。
 - **供应商配置热更新**：管理员可在后台修改 Base URL、启停供应商、逐模型启停、更新 API Key / Token 并测试连通性与鉴权。密钥使用服务端主密钥加密保存，接口只返回掩码。
-- **为 PDF 工具箱预留的架构**：任务表已有 `task_type`、输入 / 参数 / 结果产物分层；文件保存、异步执行和下载均按任务隔离，后续可直接扩展合并、拆分、裁切、旋转等操作。
+- **PDF 工具箱**：
+  - 合并多个 PDF 并按自定义顺序输出。
+  - 支持固定页数、逐页、自定义分段三种拆分方式，并自动生成结果 ZIP。
+  - 按上 / 右 / 下 / 左毫米边距裁切全部或指定页面，提供尺寸预览与常用预设。
+  - 支持页面旋转、按顺序提取、批量删除、逐页整理、插入空白页以及组合旋转 / 重排 / 删除。
+  - PDF 操作全部在服务器本地完成，不经过第三方供应商；结果同样纳入用户任务记录、权限校验和下载体系。
 
 ## 技术栈
 
@@ -36,10 +41,11 @@ app/
   security.py             scrypt 密码哈希、会话令牌、Fernet 加密
   bootstrap.py            首次启动管理员、供应商配置与站点设置初始化
   routers/
-    auth.py account.py catalog.py jobs.py admin.py
+    auth.py account.py catalog.py jobs.py admin.py pdf.py
   services/
     job_runner.py         持久化任务调度、恢复与轮询
     result_parser.py      MinerU ZIP / Agent Markdown / Paddle JSON 归一化
+    pdf_tools.py          合并、拆分、裁切、旋转、提取、删除与页面整理
     providers/
       mineru.py paddle.py 供应商协议适配器
 frontend/                 React 单页应用

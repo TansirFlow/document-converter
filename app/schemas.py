@@ -37,6 +37,14 @@ class UserStatusRequest(APIModel):
     is_active: bool
 
 
+class AdminUserCreateRequest(APIModel):
+    email: str
+    name: str = Field(min_length=1, max_length=80)
+    password: str
+    role: str = "user"
+    is_active: bool = True
+
+
 class ProviderUpdateRequest(APIModel):
     enabled: bool
     base_url: str = Field(min_length=4, max_length=500)

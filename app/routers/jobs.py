@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import uuid
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -323,6 +324,38 @@ def download_job_result(
     if job.status != "succeeded":
         raise HTTPException(status_code=409, detail="任务尚未完成")
     result_dir = _job_dir(get_settings().result_dir, job.id)
+    if job.task_type == "pdf" or job.provider == "local":
+        summary = json.loads(job.result_summary_json or "{}")
+        output_files = summary.get("output_files") or []
+        outputs_dir = (result_dir / "outputs").resolve()
+        if format == "json":
+            target = result_dir / "normalized.json"
+            filename = "normalized.json"
+        elif format == "zip":
+            target = result_dir / "pdf-results.zip"
+            with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for item in output_files:
+                    name = Path(str(item.get("name") or "")).name
+                    source = (outputs_dir / name).resolve()
+                    if name and source.is_relative_to(outputs_dir) and source.is_file():
+                        archive.write(source, arcname=name)
+            filename = "pdf-results.zip"
+        elif format.startswith("file-"):
+            try:
+                index = int(format.split("-", 1)[1])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="下载项索引无效") from exc
+            if index < 0 or index >= len(output_files):
+                raise HTTPException(status_code=404, detail="输出文件不存在")
+            name = Path(str(output_files[index].get("name") or "")).name
+            target = (outputs_dir / name).resolve()
+            if not name or not target.is_relative_to(outputs_dir) or not target.is_file():
+                raise HTTPException(status_code=404, detail="输出文件不存在")
+            filename = name
+        else:
+            raise HTTPException(status_code=400, detail="不支持的下载格式")
+        return FileResponse(target, media_type="application/zip" if filename.endswith(".zip") else ("application/json" if filename.endswith(".json") else "application/pdf"), filename=filename)
+
     allowed = {"md": ("result.md", "text/markdown; charset=utf-8"), "json": ("normalized.json", "application/json"), "txt": ("plain.txt", "text/plain; charset=utf-8"), "zip": ("bundle.zip", "application/zip"), "provider-zip": ("provider-result.zip", "application/zip")}
     if format not in allowed:
         raise HTTPException(status_code=400, detail="不支持的下载格式")

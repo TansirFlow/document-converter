@@ -51,17 +51,17 @@ export function EmptyState({ icon, title, description, action }: { icon?: ReactN
 }
 
 export function ProviderMark({ provider, size = 'md' }: { provider: string; size?: 'sm' | 'md' }) {
-  const isMineru = provider === 'mineru';
+  const known = ['mineru', 'paddle', 'local'].includes(provider) ? provider : 'local';
   return (
-    <span className={`provider-mark provider-mark--${isMineru ? 'mineru' : 'paddle'} provider-mark--${size}`} aria-hidden="true">
-      {isMineru ? 'M' : 'P'}
+    <span className={`provider-mark provider-mark--${known} provider-mark--${size}`} aria-hidden="true">
+      {known === 'mineru' ? 'M' : known === 'paddle' ? 'P' : 'PDF'}
     </span>
   );
 }
 
 export function ProviderName({ provider }: { provider: string }) {
   return (
-    <span className="provider-name"><ProviderMark provider={provider} size="sm" />{provider === 'mineru' ? 'MinerU' : 'PaddleOCR'}</span>
+    <span className="provider-name"><ProviderMark provider={provider} size="sm" />{provider === 'mineru' ? 'MinerU' : provider === 'paddle' ? 'PaddleOCR' : 'PDF 工具箱'}</span>
   );
 }
 
@@ -106,6 +106,7 @@ export function formatDate(value?: string | null, withTime = true) {
 export function featureLabel(provider: string, feature: string) {
   const labels: Record<string, string> = {
     precise: '精准解析', agent: 'Agent 轻量解析', document_parsing: '文档解析', ocr: '文字识别 OCR',
+    merge: '合并 PDF', split: '拆分 PDF', crop: '裁切 PDF', rotate: '旋转页面', extract: '提取页面', delete_pages: '删除页面', organize: '页面整理',
   };
-  return labels[feature] || (provider === 'mineru' ? feature : feature);
+  return labels[feature] || feature;
 }

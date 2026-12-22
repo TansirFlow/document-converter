@@ -4,6 +4,7 @@ import io
 import json
 import zipfile
 
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
 
 from conftest import csrf_headers, login_admin

@@ -4,10 +4,11 @@ import json
 import logging
 import shutil
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
@@ -16,6 +17,7 @@ from ..database import get_db
 from ..deps import AuthContext, client_ip, get_auth_context, require_csrf
 from ..models import AuditLog, RecognitionJob, utcnow
 from ..serializers import job_public
+from ..services.pdf_preview import PdfPreviewError, render_pdf_page
 from ..services.pdf_tools import OPERATIONS, PdfToolError, execute_pdf_operation, inspect_pdf
 
 router = APIRouter(prefix="/api/pdf", tags=["pdf-tools"])
@@ -23,11 +25,40 @@ logger = logging.getLogger("docflow.pdf")
 MAX_PDF_FILES = 20
 MAX_TOTAL_PAGES = 5000
 TOTAL_UPLOAD_FACTOR = 2.5
+PREVIEW_TTL_HOURS = 24
+PREVIEW_WIDTHS = {"thumb": 360, "large": 1500}
 
 
 def _remove_tree(path: Path) -> None:
     if path.exists() and path.is_dir():
         shutil.rmtree(path, ignore_errors=True)
+
+
+def _preview_root() -> Path:
+    root = (get_settings().temp_dir / "previews").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _preview_dir(preview_id: str) -> Path:
+    if len(preview_id) != 32 or any(ch not in "0123456789abcdef" for ch in preview_id):
+        raise HTTPException(status_code=404, detail="预览已过期或不存在")
+    root = _preview_root()
+    target = (root / preview_id).resolve()
+    if not target.is_relative_to(root):
+        raise HTTPException(status_code=404, detail="预览已过期或不存在")
+    return target
+
+
+def _cleanup_expired_previews() -> None:
+    root = _preview_root()
+    cutoff = datetime.now().timestamp() - PREVIEW_TTL_HOURS * 3600
+    try:
+        for item in root.iterdir():
+            if item.is_dir() and item.stat().st_mtime < cutoff:
+                shutil.rmtree(item, ignore_errors=True)
+    except OSError:
+        pass
 
 
 async def _save_upload(upload: UploadFile, target: Path, max_bytes: int) -> int:
@@ -50,26 +81,84 @@ async def _save_upload(upload: UploadFile, target: Path, max_bytes: int) -> int:
 
 
 @router.post("/inspect")
-async def inspect_uploaded_pdf(file: UploadFile = File(...), _ctx: AuthContext = Depends(get_auth_context)):
+async def inspect_uploaded_pdf(file: UploadFile = File(...), ctx: AuthContext = Depends(get_auth_context)):
     settings = get_settings()
-    temp_path = settings.temp_dir / f"inspect-{uuid.uuid4().hex}.pdf"
+    _cleanup_expired_previews()
+    preview_id = uuid.uuid4().hex
+    preview_dir = _preview_dir(preview_id)
+    source_path = preview_dir / "source.pdf"
+    preview_dir.mkdir(parents=True, exist_ok=True)
     try:
         max_bytes = settings.max_upload_mb * 1024 * 1024
-        await _save_upload(file, temp_path, max_bytes)
+        size = await _save_upload(file, source_path, max_bytes)
         try:
-            info = await run_in_threadpool(inspect_pdf, temp_path)
+            info = await run_in_threadpool(inspect_pdf, source_path)
         except PdfToolError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if info["pageCount"] > MAX_TOTAL_PAGES:
             raise HTTPException(status_code=400, detail=f"PDF 页数超过 {MAX_TOTAL_PAGES} 页限制")
+        filename = Path(file.filename or "document.pdf").name
+        expires_at = utcnow() + timedelta(hours=PREVIEW_TTL_HOURS)
+        metadata = {
+            "userId": ctx.user.id,
+            "filename": filename,
+            "pageCount": info["pageCount"],
+            "size": size,
+            "createdAt": utcnow().isoformat(),
+            "expiresAt": expires_at.isoformat(),
+        }
+        (preview_dir / "meta.json").write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
         return {
-            "filename": Path(file.filename or "document.pdf").name,
-            "size": temp_path.stat().st_size,
+            "previewId": preview_id,
+            "previewExpiresAt": expires_at.isoformat() + "Z",
+            "filename": filename,
+            "size": size,
             **info,
         }
+    except Exception:
+        _remove_tree(preview_dir)
+        raise
     finally:
         await file.close()
-        temp_path.unlink(missing_ok=True)
+
+
+@router.get("/previews/{preview_id}/pages/{page_index}")
+async def render_preview_page(
+    preview_id: str,
+    page_index: int,
+    size: str = Query(default="thumb"),
+    ctx: AuthContext = Depends(get_auth_context),
+):
+    if size not in PREVIEW_WIDTHS:
+        raise HTTPException(status_code=400, detail="预览尺寸无效")
+    preview_dir = _preview_dir(preview_id)
+    meta_path = preview_dir / "meta.json"
+    source_path = preview_dir / "source.pdf"
+    if not meta_path.is_file() or not source_path.is_file():
+        raise HTTPException(status_code=404, detail="预览已过期或不存在")
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=404, detail="预览已过期或不存在") from exc
+    if int(meta.get("userId") or 0) != ctx.user.id and ctx.user.role != "admin":
+        raise HTTPException(status_code=403, detail="无权访问该预览")
+    try:
+        expires = datetime.fromisoformat(str(meta.get("expiresAt") or ""))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="预览已过期或不存在") from exc
+    if expires <= utcnow():
+        _remove_tree(preview_dir)
+        raise HTTPException(status_code=404, detail="预览已过期，请重新上传文件")
+    page_count = int(meta.get("pageCount") or 0)
+    if page_index < 0 or page_index >= page_count:
+        raise HTTPException(status_code=404, detail="页面不存在")
+    cache_path = preview_dir / f"{size}-{page_index:04d}.jpg"
+    if not cache_path.is_file():
+        try:
+            await run_in_threadpool(render_pdf_page, source_path, page_index, cache_path, PREVIEW_WIDTHS[size])
+        except PdfPreviewError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return FileResponse(cache_path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
 @router.post("/jobs")

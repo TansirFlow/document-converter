@@ -67,5 +67,5 @@ export interface PdfPageInfo {
   index: number; widthPt: number; heightPt: number; widthMm: number; heightMm: number; rotation: number;
 }
 export interface PdfInspectResult {
-  filename: string; size: number; pageCount: number; pages: PdfPageInfo[];
+  previewId: string; previewExpiresAt: string; filename: string; size: number; pageCount: number; pages: PdfPageInfo[];
 }

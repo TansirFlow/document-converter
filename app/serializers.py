@@ -1,0 +1,73 @@
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from .models import RecognitionJob, User
+from .security import iso_dt
+
+
+def _loads(value: str | None) -> dict[str, Any]:
+    try:
+        data = json.loads(value or "{}")
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def user_public(user: User) -> dict[str, Any]:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "name": user.name,
+        "role": user.role,
+        "isAdmin": user.role == "admin",
+        "isActive": user.is_active,
+        "createdAt": iso_dt(user.created_at),
+        "lastLoginAt": iso_dt(user.last_login_at),
+    }
+
+
+def job_public(job: RecognitionJob, *, include_user: bool = False) -> dict[str, Any]:
+    summary = _loads(job.result_summary_json)
+    data = {
+        "id": job.id,
+        "taskType": job.task_type,
+        "provider": job.provider,
+        "feature": job.feature,
+        "model": job.model,
+        "inputMode": job.input_mode,
+        "originalFilename": job.original_filename,
+        "sourceUrl": job.source_url,
+        "fileSize": job.file_size,
+        "pageCount": summary.get("page_count") or job.page_count,
+        "status": job.status,
+        "progress": job.progress,
+        "progressMessage": job.progress_message,
+        "errorMessage": job.error_message,
+        "cancelRequested": job.cancel_requested,
+        "createdAt": iso_dt(job.created_at),
+        "submittedAt": iso_dt(job.submitted_at),
+        "completedAt": iso_dt(job.completed_at),
+        "durationMs": job.duration_ms,
+        "resultSummary": summary,
+        "isActive": job.status in {"queued", "submitting", "processing"},
+        "downloads": _download_options(job),
+    }
+    if include_user and job.user is not None:
+        data["user"] = {"id": job.user.id, "email": job.user.email, "name": job.user.name}
+    return data
+
+
+def _download_options(job: RecognitionJob) -> list[dict[str, str]]:
+    if job.status != "succeeded":
+        return []
+    options = [
+        {"format": "md", "label": "Markdown"},
+        {"format": "json", "label": "结构化 JSON"},
+        {"format": "txt", "label": "纯文本"},
+        {"format": "zip", "label": "结果打包"},
+    ]
+    if job.provider == "mineru" and job.feature == "precise":
+        options.append({"format": "provider-zip", "label": "MinerU 原始 ZIP"})
+    return options

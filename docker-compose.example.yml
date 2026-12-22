@@ -1,0 +1,23 @@
+﻿# Local development / reference deployment. Copy to docker-compose.yml and configure .env from .env.example.
+services:
+  docflow:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: document-converter:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3100:8000"
+    env_file:
+      - .env
+    volumes:
+      - docflow-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+
+volumes:
+  docflow-data:

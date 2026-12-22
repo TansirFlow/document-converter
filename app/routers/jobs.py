@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any
+from urllib.parse import unquote, urlparse
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse
+from pypdf import PdfReader
+from sqlalchemy import func, or_, select
+from sqlalchemy.orm import Session
+
+from ..bootstrap import get_system_setting, provider_models_state
+from ..catalog import get_feature, get_model, get_provider
+from ..config import get_settings
+from ..database import get_db
+from ..deps import AuthContext, client_ip, get_auth_context, require_csrf
+from ..models import AuditLog, ProviderConfig, RecognitionJob, utcnow
+from ..security import iso_dt
+from ..serializers import job_public
+from ..services.job_runner import get_job_runner
+from ..services.result_parser import build_bundle_zip
+
+router = APIRouter(prefix="/api/jobs", tags=["jobs"])
+PAGE_RANGE_AGENT_RE = re.compile(r"^\s*\d+\s*(?:-\s*\d+)?\s*$")
+PAGE_RANGE_GENERAL_RE = re.compile(r"^[0-9,\-\s]+$")
+
+
+def _option_default(option: dict[str, Any]) -> Any:
+    value = option.get("default")
+    return list(value) if isinstance(value, list) else value
+
+
+def _validate_options(model_def: dict[str, Any], feature: dict[str, Any], raw: dict[str, Any], input_mode: str) -> dict[str, Any]:
+    allowed = {item["key"]: item for item in model_def.get("options", [])}
+    unknown = set(raw) - set(allowed)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"不支持的识别参数：{', '.join(sorted(unknown))}")
+    result: dict[str, Any] = {}
+    for key, option in allowed.items():
+        modes = option.get("modes")
+        if modes and input_mode not in modes:
+            continue
+        value = raw.get(key, _option_default(option))
+        kind = option.get("type")
+        if kind == "boolean":
+            if not isinstance(value, bool):
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 必须为布尔值")
+        elif kind == "select":
+            choices = [c["value"] for c in option.get("choices", [])]
+            if value not in choices:
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 取值无效")
+        elif kind == "multi_select":
+            if not isinstance(value, list):
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 必须为数组")
+            choices = [c["value"] for c in option.get("choices", [])]
+            if any(str(v) not in choices for v in value):
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 包含无效选项")
+            value = [str(v) for v in value]
+        elif kind == "number":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 必须为数字")
+            if option.get("min") is not None and value < option["min"]:
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 小于允许范围")
+            if option.get("max") is not None and value > option["max"]:
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 超出允许范围")
+            if isinstance(option["default"], int) and isinstance(value, float) and value.is_integer():
+                value = int(value)
+        elif kind == "text":
+            if not isinstance(value, str):
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 必须为文本")
+            value = value.strip()
+            if len(value) > 500:
+                raise HTTPException(status_code=400, detail=f"参数 {option['label']} 过长")
+        result[key] = value
+
+    if feature["id"] == "agent" and result.get("pageRange"):
+        if not PAGE_RANGE_AGENT_RE.match(result["pageRange"]):
+            raise HTTPException(status_code=400, detail="Agent 页码范围仅支持单页或连续范围，例如 5 或 1-10")
+    for key in ("pageRanges", "pageRange"):
+        if result.get(key) and not PAGE_RANGE_GENERAL_RE.match(result[key]):
+            raise HTTPException(status_code=400, detail="页码范围格式无效")
+    return result
+
+
+def _extension(filename: str | None) -> str:
+    if not filename:
+        return ""
+    return Path(filename).suffix.lower().lstrip(".")
+
+
+def _extract_job_or_404(job_id: str, ctx: AuthContext, db: Session) -> RecognitionJob:
+    job = db.get(RecognitionJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if job.user_id != ctx.user.id and ctx.user.role != "admin":
+        raise HTTPException(status_code=403, detail="无权访问该任务")
+    return job
+
+
+def _job_dir(root: Path, job_id: str) -> Path:
+    resolved_root = root.resolve()
+    target = (root / job_id).resolve()
+    if not target.is_relative_to(resolved_root):
+        raise HTTPException(status_code=400, detail="非法的任务目录")
+    return target
+
+
+def _audit(db: Session, user_id: int, action: str, request: Request, job_id: str, detail: dict[str, Any] | None = None) -> None:
+    db.add(AuditLog(
+        actor_user_id=user_id,
+        action=action,
+        target_type="job",
+        target_id=job_id,
+        detail_json=json.dumps(detail or {}, ensure_ascii=False),
+        ip_address=client_ip(request),
+    ))
+
+
+@router.get("")
+def list_jobs(
+    status: str = Query(default="", max_length=30),
+    provider: str = Query(default="", max_length=40),
+    query: str = Query(default="", max_length=120),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=10, ge=1, le=100),
+    ctx: AuthContext = Depends(get_auth_context),
+    db: Session = Depends(get_db),
+):
+    filters = [RecognitionJob.user_id == ctx.user.id]
+    if status:
+        filters.append(RecognitionJob.status == status)
+    if provider:
+        filters.append(RecognitionJob.provider == provider)
+    if query.strip():
+        term = f"%{query.strip()}%"
+        filters.append(or_(RecognitionJob.original_filename.ilike(term), RecognitionJob.model.ilike(term), RecognitionJob.id.ilike(term)))
+    total = db.scalar(select(func.count(RecognitionJob.id)).where(*filters)) or 0
+    rows = db.scalars(
+        select(RecognitionJob)
+        .where(*filters)
+        .order_by(RecognitionJob.created_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return {"total": total, "page": page, "pageSize": page_size, "items": [job_public(item) for item in rows]}
+
+
+@router.post("")
+async def create_job(
+    request: Request,
+    provider: str = Form(...),
+    feature: str = Form(...),
+    model: str = Form(...),
+    input_mode: str = Form(...),
+    source_url: str | None = Form(default=None),
+    options: str = Form(default="{}"),
+    file: UploadFile | None = File(default=None),
+    ctx: AuthContext = Depends(require_csrf),
+    db: Session = Depends(get_db),
+):
+    provider_def = get_provider(provider)
+    feature_def = get_feature(provider, feature)
+    model_def = get_model(provider, feature, model)
+    if not provider_def or not feature_def or not model_def:
+        raise HTTPException(status_code=400, detail="供应商、识别类型或模型无效")
+    if input_mode not in feature_def["input_modes"] or input_mode not in {"upload", "url"}:
+        raise HTTPException(status_code=400, detail="输入方式无效")
+    config = db.get(ProviderConfig, provider)
+    if not config or not config.enabled:
+        raise HTTPException(status_code=400, detail="该供应商当前不可用")
+    if f"{provider}:{feature}:{model}" in provider_models_state(config)["disabled_models"]:
+        raise HTTPException(status_code=400, detail="该模型已由管理员停用")
+    if feature_def.get("requires_token") and not config.api_key_encrypted:
+        raise HTTPException(status_code=400, detail="该供应商尚未配置鉴权信息，请联系管理员")
+    try:
+        raw_options = json.loads(options or "{}")
+        if not isinstance(raw_options, dict):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="识别参数格式无效") from exc
+    validated_options = _validate_options(model_def, feature_def, raw_options, input_mode)
+
+    active_limit = 20 if ctx.user.role == "admin" else 5
+    active_count = db.scalar(
+        select(func.count(RecognitionJob.id)).where(
+            RecognitionJob.user_id == ctx.user.id,
+            RecognitionJob.status.in_(["queued", "submitting", "processing"]),
+        )
+    ) or 0
+    if active_count >= active_limit:
+        raise HTTPException(status_code=429, detail=f"同时进行的任务已达上限（{active_limit} 个），请等待已有任务完成")
+
+    job_id = uuid.uuid4().hex
+    stored_rel: str | None = None
+    original_filename: str | None = None
+    content_type: str | None = None
+    file_size = 0
+    page_count: int | None = None
+    source_url_value: str | None = None
+
+    if input_mode == "url":
+        source_url_value = (source_url or "").strip()
+        parsed = urlparse(source_url_value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc or len(source_url_value) > 4096:
+            raise HTTPException(status_code=400, detail="请输入有效的 http / https 文件地址")
+        url_ext = _extension(parsed.path)
+        if model == "MinerU-HTML" and url_ext not in {"html", "htm"}:
+            raise HTTPException(status_code=400, detail="HTML 解析模型仅支持 .html / .htm 地址")
+        if url_ext and url_ext not in model_def["extensions"]:
+            raise HTTPException(status_code=400, detail=f"该模型不支持 .{url_ext} 文件")
+    else:
+        if not file or not file.filename:
+            raise HTTPException(status_code=400, detail="请选择要上传的文件")
+        original_filename = Path(file.filename).name[:255]
+        ext = _extension(original_filename)
+        if not ext or ext not in model_def["extensions"]:
+            raise HTTPException(status_code=400, detail=f"该模型支持的文件格式：{', '.join(model_def['extensions'])}")
+        content_type = file.content_type
+        upload_root = get_settings().upload_dir
+        job_dir = _job_dir(upload_root, job_id)
+        job_dir.mkdir(parents=True, exist_ok=True)
+        target = job_dir / f"source.{ext}"
+        configured_limit = int(get_system_setting(db, "max_upload_mb", str(get_settings().max_upload_mb)))
+        max_mb = min(int(feature_def["max_file_mb"]), configured_limit, get_settings().max_upload_mb)
+        max_bytes = max_mb * 1024 * 1024
+        try:
+            with target.open("wb") as handle:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    file_size += len(chunk)
+                    if file_size > max_bytes:
+                        raise HTTPException(status_code=413, detail=f"文件超过 {max_mb} MB 限制")
+                    handle.write(chunk)
+            if file_size == 0:
+                raise HTTPException(status_code=400, detail="上传文件为空")
+            with target.open("rb") as handle:
+                signature = handle.read(8)
+            if ext == "pdf" and not signature.startswith(b"%PDF-"):
+                raise HTTPException(status_code=400, detail="文件内容不是有效的 PDF")
+            if ext == "pdf":
+                try:
+                    reader = PdfReader(str(target))
+                    page_count = len(reader.pages)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail="无法读取 PDF 文件，文件可能已损坏或加密") from exc
+                max_pages = feature_def.get("max_pages")
+                if max_pages and page_count > int(max_pages):
+                    raise HTTPException(status_code=400, detail=f"该识别类型最多支持 {max_pages} 页，当前 PDF 共 {page_count} 页")
+            stored_rel = f"uploads/{job_id}/source.{ext}"
+        except Exception:
+            if job_dir.exists():
+                shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        finally:
+            await file.close()
+
+    job = RecognitionJob(
+        id=job_id,
+        user_id=ctx.user.id,
+        task_type="recognition",
+        provider=provider,
+        feature=feature,
+        model=model,
+        input_mode=input_mode,
+        source_url=source_url_value,
+        original_filename=original_filename,
+        stored_input_path=stored_rel,
+        content_type=content_type,
+        file_size=file_size,
+        page_count=page_count,
+        options_json=json.dumps(validated_options, ensure_ascii=False),
+        status="queued",
+        progress=0,
+        progress_message="已进入队列，等待提交",
+    )
+    db.add(job)
+    _audit(db, ctx.user.id, "job.create", request, job_id, {"provider": provider, "feature": feature, "model": model, "inputMode": input_mode})
+    db.commit()
+    try:
+        get_job_runner().notify()
+    except RuntimeError:
+        pass
+    return {"job": job_public(job)}
+
+
+@router.get("/{job_id}/result")
+def get_job_result(job_id: str, ctx: AuthContext = Depends(get_auth_context), db: Session = Depends(get_db)):
+    job = _extract_job_or_404(job_id, ctx, db)
+    if job.status != "succeeded":
+        raise HTTPException(status_code=409, detail="任务尚未完成")
+    path = _job_dir(get_settings().result_dir, job.id) / "normalized.json"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="结果文件不存在")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@router.get("/{job_id}/assets/{asset_path:path}")
+def get_job_asset(job_id: str, asset_path: str, ctx: AuthContext = Depends(get_auth_context), db: Session = Depends(get_db)):
+    job = _extract_job_or_404(job_id, ctx, db)
+    assets_root = (_job_dir(get_settings().result_dir, job.id) / "assets").resolve()
+    decoded = unquote(asset_path).replace("\\", "/").lstrip("/")
+    target = (assets_root / decoded).resolve()
+    if not target.is_relative_to(assets_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="资源不存在")
+    return FileResponse(target)
+
+
+@router.get("/{job_id}/download")
+def download_job_result(
+    job_id: str,
+    format: str = Query(default="md"),
+    ctx: AuthContext = Depends(get_auth_context),
+    db: Session = Depends(get_db),
+):
+    job = _extract_job_or_404(job_id, ctx, db)
+    if job.status != "succeeded":
+        raise HTTPException(status_code=409, detail="任务尚未完成")
+    result_dir = _job_dir(get_settings().result_dir, job.id)
+    allowed = {"md": ("result.md", "text/markdown; charset=utf-8"), "json": ("normalized.json", "application/json"), "txt": ("plain.txt", "text/plain; charset=utf-8"), "zip": ("bundle.zip", "application/zip"), "provider-zip": ("provider-result.zip", "application/zip")}
+    if format not in allowed:
+        raise HTTPException(status_code=400, detail="不支持的下载格式")
+    filename, media_type = allowed[format]
+    target = result_dir / filename
+    if format == "zip" and not target.exists():
+        build_bundle_zip(result_dir)
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="该任务没有此格式的下载文件")
+    base = Path(job.original_filename or f"document-{job.id[:8]}").stem
+    suffix = {"md": ".md", "json": ".json", "txt": ".txt", "zip": ".zip", "provider-zip": "-mineru.zip"}[format]
+    return FileResponse(target, media_type=media_type, filename=f"{base}{suffix}")
+
+
+@router.post("/{job_id}/cancel")
+def cancel_job(job_id: str, request: Request, ctx: AuthContext = Depends(require_csrf), db: Session = Depends(get_db)):
+    job = _extract_job_or_404(job_id, ctx, db)
+    if job.status in {"succeeded", "failed", "cancelled"}:
+        raise HTTPException(status_code=400, detail="任务已结束，无需取消")
+    job.cancel_requested = True
+    if job.status == "queued":
+        job.status = "cancelled"
+        job.progress_message = "已取消"
+        job.completed_at = utcnow()
+    else:
+        job.progress_message = "正在取消，请稍候"
+    _audit(db, ctx.user.id, "job.cancel", request, job.id)
+    db.commit()
+    return {"job": job_public(job)}
+
+
+@router.delete("/{job_id}")
+def delete_job(job_id: str, request: Request, ctx: AuthContext = Depends(require_csrf), db: Session = Depends(get_db)):
+    job = _extract_job_or_404(job_id, ctx, db)
+    if job.status in {"queued", "submitting", "processing"}:
+        raise HTTPException(status_code=409, detail="任务仍在处理中，请先取消后再删除")
+    for root in (get_settings().upload_dir, get_settings().result_dir):
+        target = _job_dir(root, job.id)
+        if target.exists():
+            shutil.rmtree(target)
+    _audit(db, ctx.user.id, "job.delete", request, job.id, {"provider": job.provider, "model": job.model})
+    db.delete(job)
+    db.commit()
+    return {"ok": True}
+
+
+@router.get("/{job_id}")
+def get_job(job_id: str, ctx: AuthContext = Depends(get_auth_context), db: Session = Depends(get_db)):
+    job = _extract_job_or_404(job_id, ctx, db)
+    return {"job": job_public(job)}

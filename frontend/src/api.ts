@@ -1,0 +1,112 @@
+import type {
+  AccountOverview, AdminOverview, Job, JobResult, ProviderAdmin, ProviderDef, SiteInfo, User,
+} from './types';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+let csrfToken = '';
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setCsrfToken(token: string) { csrfToken = token || ''; }
+export function setUnauthorizedHandler(handler: (() => void) | null) { unauthorizedHandler = handler; }
+
+async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const headers = new Headers(options.headers || {});
+  headers.set('Accept', 'application/json');
+  if (method !== 'GET' && method !== 'HEAD' && csrfToken) headers.set('X-CSRF-Token', csrfToken);
+  let body: any = options.body;
+  if (body && !(body instanceof FormData) && typeof body !== 'string') {
+    headers.set('Content-Type', 'application/json');
+    body = JSON.stringify(body);
+  }
+  let response: Response;
+  try {
+    response = await fetch(path, { ...options, method, headers, body: body as BodyInit | null | undefined, credentials: 'include' });
+  } catch {
+    throw new ApiError('无法连接服务器，请检查网络后重试', 0);
+  }
+  let data: any = null;
+  const text = await response.text();
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (response.status === 401) unauthorizedHandler?.();
+  if (!response.ok) {
+    const message = data?.message || data?.detail || (response.status === 413 ? '文件过大' : '请求失败，请稍后重试');
+    throw new ApiError(String(message), response.status);
+  }
+  return data as T;
+}
+
+export const api = {
+  get: <T>(path: string) => request<T>(path),
+  post: <T>(path: string, body?: any) => request<T>(path, { method: 'POST', body }),
+  patch: <T>(path: string, body?: any) => request<T>(path, { method: 'PATCH', body }),
+  put: <T>(path: string, body?: any) => request<T>(path, { method: 'PUT', body }),
+  delete: <T>(path: string, body?: any) => request<T>(path, { method: 'DELETE', body }),
+};
+
+export const authApi = {
+  site: () => api.get<SiteInfo>('/api/site'),
+  login: (email: string, password: string) => api.post<{ user: User; csrfToken: string; sessionId: number }>('/api/auth/login', { email, password }),
+  register: (email: string, name: string, password: string) => api.post<{ user: User; csrfToken: string; sessionId: number }>('/api/auth/register', { email, name, password }),
+  me: () => api.get<{ user: User; csrfToken: string; sessionId: number }>('/api/auth/me'),
+  logout: () => api.post<{ ok: boolean }>('/api/auth/logout', {}),
+};
+
+export const accountApi = {
+  overview: () => api.get<AccountOverview>('/api/account/overview'),
+  updateProfile: (name: string) => api.patch<{ user: User }>('/api/account/profile', { name }),
+  changePassword: (currentPassword: string, newPassword: string, logoutOtherSessions: boolean) =>
+    api.post<{ ok: boolean; revokedOtherSessions: number }>('/api/account/password', { currentPassword, newPassword, logoutOtherSessions }),
+  sessions: () => api.get<{ items: { id: number; current: boolean; ipAddress: string; userAgent: string; createdAt: string; lastSeenAt: string; expiresAt: string }[] }>('/api/account/sessions'),
+  revokeSession: (id: number) => api.delete<{ ok: boolean }>(`/api/account/sessions/${id}`),
+  revokeOthers: () => api.post<{ ok: boolean; revoked: number }>('/api/account/sessions/revoke-others', {}),
+  deleteAccount: (password: string) => api.delete<{ ok: boolean }>('/api/account', { password }),
+};
+
+export const catalogApi = {
+  get: () => api.get<{ providers: ProviderDef[] }>('/api/catalog'),
+};
+
+export const jobsApi = {
+  list: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); });
+    return api.get<{ total: number; page: number; pageSize: number; items: Job[] }>(`/api/jobs?${qs.toString()}`);
+  },
+  create: (form: FormData) => api.post<{ job: Job }>('/api/jobs', form),
+  get: (id: string) => api.get<{ job: Job }>(`/api/jobs/${id}`),
+  result: (id: string) => api.get<JobResult>(`/api/jobs/${id}/result`),
+  cancel: (id: string) => api.post<{ job: Job }>(`/api/jobs/${id}/cancel`, {}),
+  remove: (id: string) => api.delete<{ ok: boolean }>(`/api/jobs/${id}`),
+};
+
+export const adminApi = {
+  overview: () => api.get<AdminOverview>('/api/admin/overview'),
+  users: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); });
+    return api.get<{ total: number; page: number; pageSize: number; items: (User & { jobCount: number; succeededCount: number })[] }>(`/api/admin/users?${qs.toString()}`);
+  },
+  updateUser: (id: number, isActive: boolean) => api.patch<{ user: User }>(`/api/admin/users/${id}`, { isActive }),
+  jobs: (params: Record<string, string | number | undefined>) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); });
+    return api.get<{ total: number; page: number; pageSize: number; items: Job[] }>(`/api/admin/jobs?${qs.toString()}`);
+  },
+  providers: () => api.get<{ items: ProviderAdmin[] }>('/api/admin/providers'),
+  updateProvider: (provider: string, payload: { enabled: boolean; baseUrl: string; apiKey?: string | null; clearApiKey?: boolean; disabledModels: string[] }) =>
+    api.put<{ provider: ProviderAdmin }>(`/api/admin/providers/${provider}`, payload),
+  testProvider: (provider: string, baseUrl?: string, apiKey?: string) =>
+    api.post<{ ok: boolean; message: string }>(`/api/admin/providers/${provider}/test`, { baseUrl, apiKey }),
+  settings: () => api.get<{ settings: { siteName: string; siteTagline: string; allowRegistration: boolean; maxUploadMb: number } }>('/api/admin/settings'),
+  updateSettings: (payload: { siteName: string; siteTagline: string; allowRegistration: boolean; maxUploadMb: number }) =>
+    api.put<{ settings: { siteName: string; siteTagline: string; allowRegistration: boolean; maxUploadMb: number } }>('/api/admin/settings', payload),
+  audit: (page = 1, pageSize = 30) => api.get<{ total: number; items: { id: number; actorUserId?: number; action: string; targetType: string; targetId: string; ipAddress: string; createdAt: string }[] }>(`/api/admin/audit?page=${page}&page_size=${pageSize}`),
+};

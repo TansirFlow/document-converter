@@ -1,0 +1,122 @@
+﻿# 页流 DocFlow
+
+一个面向 PDF 与复杂文档的多供应商识别工作台：用户在统一界面中选择 **MinerU** 或 **PaddleOCR**，再选择具体的识别类型和模型，异步提交任务，并查看 / 下载 Markdown、结构化 JSON、纯文本与图片产物。
+
+> 在线站点：<https://document.20030713.xyz>
+> 公开仓库仅包含源代码，不包含任何真实 API Key、会话密钥、管理员密码或服务器配置。
+
+## 功能概览
+
+- **登录后才能使用**：邮箱 + 密码注册 / 登录，HttpOnly 会话 Cookie，服务端会话撤销，密码与登录限速。
+- **完整的账户基础功能**：个人资料、修改密码、登录会话管理、退出其他设备、账户数据概览、删除账户与个人文件。
+- **供应商 → 识别功能 → 模型** 三级选择：
+  - **MinerU 精准解析**：`MinerU VLM`、`MinerU Pipeline`、`MinerU-HTML`，支持 PDF、图片、Office 与 HTML，输出 Markdown / JSON，并可附带 DOCX、HTML、LaTeX。
+  - **MinerU Agent 轻量解析**：免 Token、单文件 ≤ 10 MB、≤ 20 页，固定轻量 Pipeline。
+  - **PaddleOCR 文档解析**：`PP-StructureV3`、`PaddleOCR-VL-1.8`、`1.6`、`1.5` 与初代 VL，支持版面、公式、表格、图表、印章识别与 Markdown / JSON 输出。
+  - **PaddleOCR 通用 OCR**：`PP-OCRv6`、`PP-OCRv5`、`PP-OCRv5-latin`，返回识别文本、置信度与可视化图片。
+- **统一任务系统**：异步提交、实时进度轮询、取消任务、失败原因、历史记录、分页 / 搜索 / 状态筛选、结果资源鉴权下载。
+- **管理后台**：站点数据总览、14 天任务趋势、供应商分布、模型调用统计、用户管理、全站任务、操作审计日志。
+- **供应商配置热更新**：管理员可在后台修改 Base URL、启停供应商、逐模型启停、更新 API Key / Token 并测试连通性与鉴权。密钥使用服务端主密钥加密保存，接口只返回掩码。
+- **为 PDF 工具箱预留的架构**：任务表已有 `task_type`、输入 / 参数 / 结果产物分层；文件保存、异步执行和下载均按任务隔离，后续可直接扩展合并、拆分、裁切、旋转等操作。
+
+## 技术栈
+
+- **后端**：Python 3.12、FastAPI、SQLAlchemy 2、SQLite（WAL）、httpx、cryptography、pypdf
+- **前端**：React 18、TypeScript、Vite、React Router、React Markdown、remark-gfm、KaTeX、Lucide
+- **部署**：多阶段 Docker 构建、Docker Compose、1Panel + OpenResty 反向代理
+
+## 目录结构
+
+```text
+app/
+  main.py                 FastAPI 入口、安全响应头、SPA 托管
+  config.py               环境变量与运行配置
+  models.py               Users / Sessions / Providers / Jobs / Audit
+  catalog.py              供应商、识别功能、模型及参数元数据
+  security.py             scrypt 密码哈希、会话令牌、Fernet 加密
+  bootstrap.py            首次启动管理员、供应商配置与站点设置初始化
+  routers/
+    auth.py account.py catalog.py jobs.py admin.py
+  services/
+    job_runner.py         持久化任务调度、恢复与轮询
+    result_parser.py      MinerU ZIP / Agent Markdown / Paddle JSON 归一化
+    providers/
+      mineru.py paddle.py 供应商协议适配器
+frontend/                 React 单页应用
+tests/                    后端 API 自动化测试
+Dockerfile                Node 构建 + Python 运行时多阶段镜像
+docker-compose.example.yml
+.env.example              仅包含占位符的环境变量模板
+```
+
+
+## 安全设计
+
+- 密码使用随机盐 `scrypt`（N=16384, r=8, p=1, 64 字节摘要）保存，不保存明文。
+- 登录成功后生成 256 位随机会话令牌，仅 Cookie 持有；数据库只保存 SHA-256 摘要。
+- 会话 Cookie 为 `HttpOnly`、`SameSite=Lax`，生产环境自动启用 `Secure`。
+- 所有已登录写操作要求 `X-CSRF-Token`，令牌绑定到当前会话。
+- 供应商 API Key 使用由 `APP_SECRET_KEY` 派生的 Fernet 主密钥加密，管理接口永不明文返回。
+- 上传文件按任务隔离；结果资源、下载与任务详情均检查所有者或管理员权限。
+- ZIP 结果采用路径穿越检查、文件数与解压后总大小限制；上传限制同时校验扩展名、大小、PDF 签名与页数。
+- 登录失败限速、同时活跃任务数限制、管理员账户停用保护和操作审计。
+
+> `APP_SECRET_KEY` 一旦上线不要随意更换，否则数据库中已加密的供应商密钥将无法解密。若不慎更换，请由管理员在后台重新填写供应商密钥。
+
+## 环境变量
+
+复制 `.env.example` 为 `.env`，再填写生产值。`.env` 已被 `.gitignore` 和 `.dockerignore` 排除，禁止提交。
+
+| 变量 | 说明 |
+|---|---|
+| `APP_ENV` | 生产环境设为 `production`（关闭接口文档、启用 Secure Cookie） |
+| `APP_SECRET_KEY` | 长随机串，用于派生供应商密钥加密主密钥 |
+| `DATA_DIR` | SQLite、上传文件与结果文件持久化目录，默认 `/data` |
+| `COOKIE_SECURE` | HTTPS 生产环境设为 `true` |
+| `SESSION_TTL_HOURS` | 会话有效期，默认 168 小时 |
+| `MAX_UPLOAD_MB` | 容器允许的最大单文件 MB，默认 205 |
+| `BOOTSTRAP_ADMIN_EMAIL` | 首次启动创建的管理员邮箱 |
+| `BOOTSTRAP_ADMIN_PASSWORD` | 首次启动创建的管理员临时密码，登录后请修改 |
+| `MINERU_API_TOKEN` | MinerU 精准解析 Token（仅服务器环境，首次启动加密入库） |
+| `PADDLEOCR_ACCESS_TOKEN` | PaddleOCR Access Token（仅服务器环境，首次启动加密入库） |
+| `PUBLIC_BASE_URL` | 公网访问地址，例如 `https://document.20030713.xyz` |
+| `JOB_RUNNER_ENABLED` | 是否启动后台任务轮询，生产设为 `true` |
+
+管理员首次启动后可以在后台修改供应商密钥，数据库中的新值优先并会持续保留。
+
+## 本地开发
+
+```bash
+# 1. 后端
+python -m venv .venv
+.venv/Scripts/activate          # Windows
+# source .venv/bin/activate     # Linux / macOS
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest -q
+uvicorn app.main:app --reload --port 8000
+
+# 2. 前端（另一个终端）
+cd frontend
+npm install
+npm run dev
+```
+
+前端开发服务器默认运行在 `http://localhost:5173`，并将 `/api` 代理到 `http://127.0.0.1:8000`。
+
+## Docker 运行
+
+```bash
+cp .env.example .env
+# 编辑 .env，填入随机密钥和管理员初始化信息
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d --build
+```
+
+容器只映射 `127.0.0.1:3100:8000`，由宿主机 OpenResty 或 1Panel 网站反向代理对外提供 HTTPS。持久化数据保存在命名卷 `docflow-data` 的 `/data` 中。
+
+## 供应商接口说明
+
+- **MinerU 精准解析**：上传文件先申请签名 URL（`/api/v4/file-urls/batch`）后 PUT 上传；URL 模式调用 `/api/v4/extract/task`；完成后下载 ZIP 并安全解压、重写图片地址。
+- **MinerU Agent 轻量解析**：`/api/v1/agent/parse/file` 或 `/api/v1/agent/parse/url`，完成后下载 Markdown。
+- **PaddleOCR**：文件以 multipart 提交、URL 以 JSON 提交到 `/api/v2/ocr/jobs`；轮询任务到 `done` 后下载 JSON，提取 `layoutParsingResults` 或 `ocrResults`，缓存可视化图片并归一化。
+- 供应商凭据仅由后端在任务执行时解密使用，不会发送给浏览器或写入任务日志。

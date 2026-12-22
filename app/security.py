@@ -1,0 +1,123 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import re
+import secrets
+from datetime import datetime, timezone
+
+from cryptography.fernet import Fernet, InvalidToken
+
+from .config import get_settings
+
+EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def iso_dt(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def validate_email(email: str) -> str:
+    normalized = normalize_email(email)
+    if len(normalized) > 255 or not EMAIL_RE.match(normalized):
+        raise ValueError("请输入有效的邮箱地址")
+    return normalized
+
+
+def validate_password(password: str) -> None:
+    if len(password) < 8:
+        raise ValueError("密码至少需要 8 位")
+    if len(password) > 128:
+        raise ValueError("密码不能超过 128 位")
+    if not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise ValueError("密码需要同时包含字母和数字")
+
+
+def _b64(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii")
+
+
+def _unb64(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value.encode("ascii"))
+
+
+def hash_password(password: str) -> str:
+    validate_password(password)
+    salt = secrets.token_bytes(16)
+    n, r, p, dklen = 2**14, 8, 1, 64
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=n, r=r, p=p, dklen=dklen)
+    return f"scrypt${n}${r}${p}${_b64(salt)}${_b64(digest)}"
+
+
+def verify_password(password: str, encoded: str) -> bool:
+    try:
+        scheme, n, r, p, salt_b64, digest_b64 = encoded.split("$", 5)
+        if scheme != "scrypt":
+            return False
+        salt = _unb64(salt_b64)
+        expected = _unb64(digest_b64)
+        actual = hashlib.scrypt(
+            password.encode("utf-8"), salt=salt, n=int(n), r=int(r), p=int(p), dklen=len(expected)
+        )
+        return hmac.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+
+def new_session_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+def new_csrf_token() -> str:
+    return secrets.token_urlsafe(28)
+
+
+def hash_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _fernet() -> Fernet:
+    raw = hashlib.sha256(get_settings().app_secret_key.encode("utf-8")).digest()
+    return Fernet(base64.urlsafe_b64encode(raw))
+
+
+def encrypt_secret(value: str) -> str:
+    return _fernet().encrypt(value.encode("utf-8")).decode("ascii")
+
+
+def decrypt_secret(value: str | None) -> str:
+    if not value:
+        return ""
+    try:
+        return _fernet().decrypt(value.encode("ascii")).decode("utf-8")
+    except InvalidToken as exc:
+        raise RuntimeError("无法解密供应商密钥，请检查 APP_SECRET_KEY 是否发生变化") from exc
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    tail = value[-4:] if len(value) >= 4 else value
+    return f"••••••••{tail}"
+
+
+def mask_api_key_encrypted(encrypted: str | None) -> str:
+    if not encrypted:
+        return ""
+    try:
+        return mask_secret(decrypt_secret(encrypted))
+    except RuntimeError:
+        return "已配置（无法解密）"

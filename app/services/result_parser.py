@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import logging
 import mimetypes
 import posixpath
 import re
@@ -16,8 +17,10 @@ import httpx
 from sqlalchemy.orm import Session
 
 from ..models import RecognitionJob
+from .docx_export import generate_docx
 from .providers.base import PollResult
 
+logger = logging.getLogger("docflow.results")
 MAX_RESULT_BYTES = 600 * 1024 * 1024
 MAX_ZIP_FILES = 6000
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp"}
@@ -205,6 +208,16 @@ async def _finalize_mineru_zip(job: RecognitionJob, result_url: str, result_dir:
     markdown = source_md.read_text(encoding="utf-8", errors="replace")
     markdown = rewrite_markdown_assets(markdown, mapping)
     plain = _strip_markdown(markdown)
+    meta: dict[str, Any] = {"result_kind": "zip", "provider_zip": True}
+    docx_candidates = sorted(source_dir.rglob("*.docx"), key=lambda item: (item.name.lower() != "full.docx", len(item.as_posix())))
+    if docx_candidates:
+        docx_target = result_dir / "result.docx"
+        shutil.copy2(docx_candidates[0], docx_target)
+        meta.update({
+            "has_word": True,
+            "word_source": "mineru",
+            "word_bytes": docx_target.stat().st_size,
+        })
     normalized = {
         "version": 1,
         "provider": "mineru",
@@ -213,7 +226,7 @@ async def _finalize_mineru_zip(job: RecognitionJob, result_url: str, result_dir:
         "pages": [{"index": 1, "markdown": markdown, "plain_text": plain}],
         "artifacts": artifacts,
         "source_files": entries,
-        "meta": {"result_kind": "zip", "provider_zip": True},
+        "meta": meta,
     }
     _json_write(result_dir / "normalized.json", normalized)
     (result_dir / "result.md").write_text(markdown, encoding="utf-8")
@@ -346,6 +359,28 @@ async def _finalize_paddle(job: RecognitionJob, result_url: str, result_dir: Pat
     plain = "\n\n".join(page["plain_text"] for page in pages if page["plain_text"]).strip()
     (result_dir / "result.md").write_text(combined, encoding="utf-8")
     (result_dir / "plain.txt").write_text(plain, encoding="utf-8")
+    meta: dict[str, Any] = {"result_kind": "paddle_ocr" if is_ocr else "paddle_doc", "row_count": len(rows)}
+    try:
+        job_options = json.loads(job.options_json or "{}")
+    except json.JSONDecodeError:
+        job_options = {}
+    if job_options.get("exportWord") and combined:
+        try:
+            docx_target = result_dir / "result.docx"
+            generate_docx(
+                combined,
+                docx_target,
+                assets_dir=result_dir / "assets",
+                job_id=job.id,
+                title=Path(job.original_filename or "document").stem,
+            )
+            meta.update({
+                "has_word": True,
+                "word_source": "paddle",
+                "word_bytes": docx_target.stat().st_size,
+            })
+        except Exception as exc:
+            logger.warning("Paddle DOCX export failed for job %s: %s", job.id, exc)
     normalized = {
         "version": 1,
         "provider": "paddle",
@@ -353,7 +388,7 @@ async def _finalize_paddle(job: RecognitionJob, result_url: str, result_dir: Pat
         "model": job.model,
         "pages": pages,
         "artifacts": artifacts,
-        "meta": {"result_kind": "paddle_ocr" if is_ocr else "paddle_doc", "row_count": len(rows)},
+        "meta": meta,
     }
     _json_write(result_dir / "normalized.json", normalized)
     return normalized
@@ -386,12 +421,18 @@ async def finalize_job_result(job: RecognitionJob, poll: PollResult, root_dir: P
         else:
             raise ResultProcessingError("不支持的供应商结果类型")
     build_bundle_zip(result_dir)
+    result_meta = normalized.get("meta") or {}
+    word_path = result_dir / "result.docx"
     summary = {
         "page_count": len(normalized.get("pages") or []) or job.page_count or 0,
         "artifact_count": len(normalized.get("artifacts") or []),
-        "result_kind": normalized.get("meta", {}).get("result_kind", poll.result_kind),
+        "result_kind": result_meta.get("result_kind", poll.result_kind),
         "preview_characters": len(normalized.get("pages", [{}])[0].get("plain_text", "")) if normalized.get("pages") else 0,
         "has_preview": True,
+        "has_word": word_path.is_file(),
     }
+    if word_path.is_file():
+        summary["word_bytes"] = word_path.stat().st_size
+        summary["word_source"] = result_meta.get("word_source") or ("mineru" if job.provider == "mineru" else "paddle")
     _json_write(result_dir / "summary.json", summary)
     return summary

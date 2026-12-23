@@ -36,6 +36,10 @@ PAGE_RANGE_AGENT = _opt(
 PADDLE_PAGE_RANGES = _opt(
     "pageRanges", "页码范围", "text", "", "例如 1-10 或 2,4-6；留空处理全部页面。", placeholder="1-10"
 )
+PADDLE_EXPORT_WORD = _opt(
+    "exportWord", "生成 Word 文档", "boolean", False,
+    "PaddleOCR 官方接口不直接返回 Word；开启后由本站根据识别结果生成 .docx。"
+)
 
 MINERU_HTML_OPTIONS = [
     _opt("extraFormats", "附加导出格式", "multi_select", [], "HTML 源文件仅输出 Markdown。", choices=[], modes=["upload", "url"]),
@@ -109,6 +113,7 @@ PADDLE_STRUCTURE_OPTIONS = [
     _opt("showFormulaNumber", "显示公式编号", "boolean", False, "保留公式编号。"),
     _opt("visualize", "生成可视化图", "boolean", True, "输出版面、表格等可视化图片。"),
     PADDLE_PAGE_RANGES,
+    PADDLE_EXPORT_WORD,
 ]
 
 def _paddle_vl_options() -> list[dict]:
@@ -129,6 +134,7 @@ def _paddle_vl_options() -> list[dict]:
         _opt("maxNewTokens", "最大生成 Token", "number", 4096, "单个区域的生成上限。", min=64, max=32768, step=64, advanced=True),
         _opt("visualize", "生成可视化图", "boolean", True, "输出版面与识别可视化结果。"),
         PADDLE_PAGE_RANGES,
+        PADDLE_EXPORT_WORD,
     ]
 
 PADDLE_OCR_OPTIONS = [

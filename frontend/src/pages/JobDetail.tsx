@@ -128,7 +128,7 @@ export default function JobDetailPage() {
             <div className="download-grid">
               {job.downloads.map((item, index) => (
                 <a className={`download-card download-card--${index === 0 ? 'primary' : 'default'}`} href={`/api/jobs/${job.id}/download?format=${item.format}`} key={item.format}>
-                  <span>{item.format === 'md' ? <FileText size={19} /> : item.format === 'json' ? <FileJson2 size={19} /> : <Download size={19} />}</span>
+                  <span>{item.format === 'md' || item.format === 'docx' ? <FileText size={19} /> : item.format === 'json' ? <FileJson2 size={19} /> : <Download size={19} />}</span>
                   <div><strong>{item.label}</strong><small>{item.filename ? `${item.pageCount ? `${item.pageCount} 页 · ` : ''}${formatBytes(item.size || 0)}` : `.${item.format === 'provider-zip' ? 'zip（原始）' : item.format}`}</small></div>
                 </a>
               ))}

@@ -13,12 +13,13 @@
   - **MinerU 精准解析**：`MinerU VLM`、`MinerU Pipeline`、`MinerU-HTML`，支持 PDF、图片、Office 与 HTML，输出 Markdown / JSON，并可附带 DOCX、HTML、LaTeX。
   - **MinerU Agent 轻量解析**：免 Token、单文件 ≤ 10 MB、≤ 20 页，固定轻量 Pipeline。
   - **PaddleOCR 文档解析**：`PP-StructureV3`、`PaddleOCR-VL-1.8`、`1.6`、`1.5` 与初代 VL，支持版面、公式、表格、图表、印章识别与 Markdown / JSON 输出。
+  - **Word 导出**：MinerU 精准解析可直接获取官方 DOCX；PaddleOCR 文档解析可选择由本站根据识别结果生成可编辑 DOCX。
   - **PaddleOCR 通用 OCR**：`PP-OCRv6`、`PP-OCRv5`、`PP-OCRv5-latin`，返回识别文本、置信度与可视化图片。
 - **统一任务系统**：异步提交、实时进度轮询、取消任务、失败原因、历史记录、分页 / 搜索 / 状态筛选、结果资源鉴权下载。
 - **管理后台**：站点数据总览、14 天任务趋势、供应商分布、模型调用统计、用户管理（可手动创建用户、设置角色与启停账户）、全站任务、操作审计日志。
 - **供应商配置热更新**：管理员可在后台修改 Base URL、启停供应商、逐模型启停、更新 API Key / Token 并测试连通性与鉴权。密钥使用服务端主密钥加密保存，接口只返回掩码。
 - **可视化 PDF 工具箱**：
-  - 服务端使用 pypdfium2 将真实 PDF 页面渲染为缩略图和画布预览，按用户权限隔离并在 24 小时后自动过期。
+  - 服务端使用 pypdfium2 串行安全渲染真实 PDF 页面；浏览器按视口懒加载、并发限流并自动重试，按用户权限隔离且 24 小时后过期。
   - 拆分：直接点击页面之间的位置插入或取消剪刀分隔线，也可按每 N 页或逐页快速分隔。
   - 裁切：在真实页面画布上拖动裁切框，通过 8 个边角手柄调整范围，毫米参数实时同步。
   - 旋转 / 提取 / 删除：点击页面缩略图选择，实时显示旋转方向、输出顺序和删除标记。
@@ -27,7 +28,7 @@
 
 ## 技术栈
 
-- **后端**：Python 3.12、FastAPI、SQLAlchemy 2、SQLite（WAL）、httpx、cryptography、pypdf、pypdfium2、Pillow
+- **后端**：Python 3.12、FastAPI、SQLAlchemy 2、SQLite（WAL）、httpx、cryptography、pypdf、pypdfium2、Pillow、python-docx
 - **前端**：React 18、TypeScript、Vite、React Router、React Markdown、remark-gfm、KaTeX、Lucide
 - **部署**：多阶段 Docker 构建、Docker Compose、1Panel + OpenResty 反向代理
 
@@ -47,6 +48,7 @@ app/
     job_runner.py         持久化任务调度、恢复与轮询
     result_parser.py      MinerU ZIP / Agent Markdown / Paddle JSON 归一化
     pdf_tools.py          合并、拆分、裁切、旋转、提取、删除与页面整理
+    docx_export.py        Markdown / 识别结果导出为可编辑 DOCX
     providers/
       mineru.py paddle.py 供应商协议适配器
 frontend/                 React 单页应用
@@ -125,5 +127,5 @@ docker compose up -d --build
 
 - **MinerU 精准解析**：上传文件先申请签名 URL（`/api/v4/file-urls/batch`）后 PUT 上传；URL 模式调用 `/api/v4/extract/task`；完成后下载 ZIP 并安全解压、重写图片地址。
 - **MinerU Agent 轻量解析**：`/api/v1/agent/parse/file` 或 `/api/v1/agent/parse/url`，完成后下载 Markdown。
-- **PaddleOCR**：文件以 multipart 提交、URL 以 JSON 提交到 `/api/v2/ocr/jobs`；轮询任务到 `done` 后下载 JSON，提取 `layoutParsingResults` 或 `ocrResults`，缓存可视化图片并归一化。
+- **PaddleOCR**：文件以 multipart 提交、URL 以 JSON 提交到 `/api/v2/ocr/jobs`；轮询任务到 `done` 后下载 JSON，提取 `layoutParsingResults` 或 `ocrResults`，缓存可视化图片并归一化。 PaddleOCR 官方任务接口不返回 Word；勾选“生成 Word 文档”后由本站将归一化 Markdown 转成 DOCX。
 - 供应商凭据仅由后端在任务执行时解密使用，不会发送给浏览器或写入任务日志。

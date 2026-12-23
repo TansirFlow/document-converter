@@ -356,7 +356,7 @@ def download_job_result(
             raise HTTPException(status_code=400, detail="不支持的下载格式")
         return FileResponse(target, media_type="application/zip" if filename.endswith(".zip") else ("application/json" if filename.endswith(".json") else "application/pdf"), filename=filename)
 
-    allowed = {"md": ("result.md", "text/markdown; charset=utf-8"), "json": ("normalized.json", "application/json"), "txt": ("plain.txt", "text/plain; charset=utf-8"), "zip": ("bundle.zip", "application/zip"), "provider-zip": ("provider-result.zip", "application/zip")}
+    allowed = {"md": ("result.md", "text/markdown; charset=utf-8"), "json": ("normalized.json", "application/json"), "txt": ("plain.txt", "text/plain; charset=utf-8"), "zip": ("bundle.zip", "application/zip"), "docx": ("result.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), "provider-zip": ("provider-result.zip", "application/zip")}
     if format not in allowed:
         raise HTTPException(status_code=400, detail="不支持的下载格式")
     filename, media_type = allowed[format]
@@ -366,7 +366,7 @@ def download_job_result(
     if not target.exists():
         raise HTTPException(status_code=404, detail="该任务没有此格式的下载文件")
     base = Path(job.original_filename or f"document-{job.id[:8]}").stem
-    suffix = {"md": ".md", "json": ".json", "txt": ".txt", "zip": ".zip", "provider-zip": "-mineru.zip"}[format]
+    suffix = {"md": ".md", "json": ".json", "txt": ".txt", "zip": ".zip", "docx": ".docx", "provider-zip": "-mineru.zip"}[format]
     return FileResponse(target, media_type=media_type, filename=f"{base}{suffix}")
 
 

@@ -39,7 +39,10 @@ def get_auth_context(request: Request, db: Session = Depends(get_db)) -> AuthCon
         raise HTTPException(status_code=401, detail="账户不可用")
     if (now - session.last_seen_at).total_seconds() > 300:
         session.last_seen_at = now
-        db.commit()
+    # Close the read transaction before the route performs slow work. Keeping
+    # the SQLAlchemy connection checked out for the whole response exhausts the
+    # SQLite pool when the browser loads many preview images concurrently.
+    db.commit()
     return AuthContext(user=user, session=session)
 
 

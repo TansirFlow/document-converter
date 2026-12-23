@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from .models import RecognitionJob, User
@@ -86,6 +87,19 @@ def _download_options(job: RecognitionJob) -> list[dict[str, Any]]:
         {"format": "txt", "label": "纯文本"},
         {"format": "zip", "label": "结果打包"},
     ]
+    summary = _loads(job.result_summary_json)
+    if summary.get("has_word"):
+        word_label = (
+            "Word 文档（本站生成）"
+            if summary.get("word_source") == "paddle"
+            else "Word 文档 (.docx)"
+        )
+        options.insert(0, {
+            "format": "docx",
+            "label": word_label,
+            "filename": f"{Path(job.original_filename or 'document').stem}.docx",
+            "size": int(summary.get("word_bytes") or 0),
+        })
     if job.provider == "mineru" and job.feature == "precise":
-        options.append({"format": "provider-zip", "label": "MinerU ?? ZIP"})
+        options.append({"format": "provider-zip", "label": "MinerU 原始 ZIP"})
     return options

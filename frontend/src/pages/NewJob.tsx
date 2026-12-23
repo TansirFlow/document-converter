@@ -243,7 +243,7 @@ export default function NewJobPage() {
               <div><dt>模型</dt><dd>{selectedModel?.name || '—'}</dd></div>
               <div><dt>输入方式</dt><dd>{inputMode === 'upload' ? '本地上传' : '远程 URL'}</dd></div>
               <div><dt>文件限制</dt><dd>{selectedFeature ? `${selectedFeature.max_file_mb} MB${selectedFeature.max_pages ? ` / ${selectedFeature.max_pages} 页` : ''}` : '—'}</dd></div>
-              <div><dt>输出格式</dt><dd>{selectedFeature ? selectedFeature.output_formats.map((x) => x.toUpperCase()).join(' · ') : '—'}</dd></div>
+              <div><dt>输出格式</dt><dd>{selectedFeature ? [...selectedFeature.output_formats, ...(options.exportWord ? ['docx'] : [])].map((x) => x.toUpperCase()).join(' · ') : '—'}</dd></div>
             </dl>
             <div className="summary-divider" />
             {selectedModel?.available ? (

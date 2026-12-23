@@ -55,6 +55,7 @@ class PaddleAdapter:
     @staticmethod
     def _optional_payload(options: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         payload = dict(options)
+        payload.pop("exportWord", None)
         page_ranges = payload.pop("pageRanges", None)
         payload = {k: v for k, v in payload.items() if v is not None}
         return payload, (str(page_ranges).strip() if page_ranges else None)

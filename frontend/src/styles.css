@@ -185,9 +185,12 @@ h1,h2,h3 { letter-spacing:-.025em; }
 .provider-card__features { display:flex; flex-wrap:wrap; gap:8px; }
 .provider-card__features span { display:inline-flex; align-items:center; gap:5px; background:var(--paper); border:1px solid var(--line); padding:6px 9px; border-radius:8px; font-size:11px; font-weight:650; color:var(--ink-soft); }
 .provider-card__foot { display:flex; justify-content:space-between; margin-top:17px; padding-top:13px; border-top:1px dashed var(--line); color:var(--muted); font-size:10.5px; }
-.provider-mark { display:inline-grid; place-items:center; border-radius:13px; font-family:var(--font-serif); font-weight:800; color:white; flex:0 0 auto; }
+.provider-mark { display:inline-grid; place-items:center; overflow:hidden; border-radius:13px; font-family:var(--font-serif); font-weight:800; color:white; flex:0 0 auto; background:#fff; }
+.provider-mark img { display:block; width:100%; height:100%; object-fit:contain; pointer-events:none; }
 .provider-mark--md { width:46px; height:46px; font-size:23px; } .provider-mark--sm { width:28px; height:28px; border-radius:8px; font-size:14px; }
-.provider-mark--mineru { background:linear-gradient(135deg,#d65f43,#ea8b58); box-shadow:0 6px 15px rgba(214,95,67,.22); } .provider-mark--paddle { background:linear-gradient(135deg,#246faa,#3e91c4); box-shadow:0 6px 15px rgba(36,111,170,.2); }
+.provider-mark--mineru { padding:5px; background:#fff; border:1px solid #e4d9d1; box-shadow:0 6px 15px rgba(214,95,67,.14); }
+.provider-mark--paddle { padding:0; background:#2b43ff; border:1px solid rgba(36,68,255,.2); box-shadow:0 6px 15px rgba(36,111,170,.18); }
+.provider-mark--sm.provider-mark--mineru { padding:3px; }
 .provider-name,.engine-cell { display:inline-flex; align-items:center; gap:7px; font-weight:650; font-size:12px; }
 .engine-cell > span { display:flex; flex-direction:column; gap:2px; } .engine-cell strong { font-size:12px; } .engine-cell small { color:var(--muted); font-size:10px; font-weight:500; }
 .table-wrap { overflow-x:auto; }
@@ -300,6 +303,7 @@ h1,h2,h3 { letter-spacing:-.025em; }
 .job-hero { padding:22px 25px; }
 .job-hero__main { display:flex; align-items:center; gap:14px; }
 .job-hero__icon .provider-mark { width:55px; height:55px; font-size:26px; border-radius:16px; }
+.job-hero__icon .provider-mark--mineru { padding:6px; }
 .job-hero h1 { font-family:var(--font-serif); font-size:clamp(22px,2.8vw,32px); margin:5px 0 3px; overflow-wrap:anywhere; }
 .job-hero__main p { color:var(--muted); font-size:12px; margin:0; }
 .job-hero__meta { display:flex; align-items:center; gap:9px; font-size:10.5px; color:var(--muted); }

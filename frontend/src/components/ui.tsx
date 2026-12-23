@@ -54,7 +54,7 @@ export function ProviderMark({ provider, size = 'md' }: { provider: string; size
   const known = ['mineru', 'paddle', 'local'].includes(provider) ? provider : 'local';
   return (
     <span className={`provider-mark provider-mark--${known} provider-mark--${size}`} aria-hidden="true">
-      {known === 'mineru' ? 'M' : known === 'paddle' ? 'P' : 'PDF'}
+      {known === 'mineru' ? <img src="/brands/mineru.svg" alt="" draggable={false} /> : known === 'paddle' ? <img src="/brands/paddleocr.png" alt="" draggable={false} /> : 'PDF'}
     </span>
   );
 }

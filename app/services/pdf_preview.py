@@ -24,6 +24,8 @@ def render_pdf_page(source: Path, page_index: int, destination: Path, target_wid
     temp = destination.with_name(f"{destination.name}.{uuid.uuid4().hex}.tmp.jpg")
     try:
         with _PDFIUM_LOCK:
+            if destination.is_file() and destination.stat().st_size > 0:
+                return destination
             doc = None
             page = None
             bitmap = None
@@ -52,9 +54,9 @@ def render_pdf_page(source: Path, page_index: int, destination: Path, target_wid
                         doc.close()
                     except Exception:
                         pass
-        image.save(temp, "JPEG", quality=84, optimize=True)
-        temp.replace(destination)
-        return destination
+            image.save(temp, "JPEG", quality=84, optimize=True)
+            temp.replace(destination)
+            return destination
     except PdfPreviewError:
         temp.unlink(missing_ok=True)
         raise

@@ -119,6 +119,19 @@ def test_preview_endpoint_and_pdfium_concurrent_rendering(client):
         assert all(size > 300 for size in sizes), sizes
 
 
+def test_preview_same_page_concurrent_cache_write_is_serialized(tmp_path):
+    source = tmp_path / "same-page.pdf"
+    source.write_bytes(make_image_pdf(2))
+    destination = tmp_path / "shared-thumb.jpg"
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: render_pdf_page(source, 0, destination, 360), range(8)))
+
+    assert all(path == destination for path in results)
+    assert destination.is_file() and destination.stat().st_size > 300
+    assert not list(tmp_path.glob("*.tmp.jpg"))
+
+
 def test_docx_exporter_preserves_structure_and_images(tmp_path):
     assets = tmp_path / "assets"
     assets.mkdir()

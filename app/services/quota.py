@@ -29,7 +29,8 @@ def parse_mineru_usage(payload: dict[str, Any]) -> dict[str, Any]:
     daily_used = max(0, int(daily.get("used") or 0))
     raw_left = int(daily.get("left") or 0)
     daily_remaining = max(0, raw_left)
-    daily_total = daily_used + daily_remaining if raw_left >= 0 else daily_used
+    priority_total = daily_used + raw_left
+    daily_total = priority_total if priority_total > 0 else daily_used
     versions = data.get("version") if isinstance(data.get("version"), dict) else {}
     return {
         "dailyUsed": daily_used,
@@ -41,6 +42,7 @@ def parse_mineru_usage(payload: dict[str, Any]) -> dict[str, Any]:
         "isPro": bool(data.get("is_pro")),
         "versions": {str(key): str(value) for key, value in versions.items()},
         "overQuota": raw_left < 0,
+        "overQuotaPages": max(0, -raw_left),
     }
 
 

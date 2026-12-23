@@ -130,5 +130,5 @@ docker compose up -d --build
 - **MinerU 精准解析**：上传文件先申请签名 URL（`/api/v4/file-urls/batch`）后 PUT 上传；URL 模式调用 `/api/v4/extract/task`；完成后下载 ZIP 并安全解压、重写图片地址。
 - **MinerU Agent 轻量解析**：`/api/v1/agent/parse/file` 或 `/api/v1/agent/parse/url`，完成后下载 Markdown。
 - **PaddleOCR**：文件以 multipart 提交、URL 以 JSON 提交到 `/api/v2/ocr/jobs`；轮询任务到 `done` 后下载 JSON，提取 `layoutParsingResults` 或 `ocrResults`，缓存可视化图片并归一化。 PaddleOCR 官方任务接口不返回 Word；勾选“生成 Word 文档”后由本站将归一化 Markdown 转成 DOCX。
-- **额度查询**：MinerU 通过官方 `/api/v4/extract/status` 读取每日及累计页数；PaddleOCR 官方任务 API 未开放额度接口，后台显示本站任务统计并引导到 AI Studio 查看。
+- **额度查询**：MinerU 通过官方 `/api/v4/extract/status` 读取每日及累计页数；其中每天 1,000 页是最高优先级解析额度，超出后仍可继续解析但优先级降低，并非每日只能处理 1,000 页。PaddleOCR 官方任务 API 未开放额度接口，后台显示本站任务统计并引导到 AI Studio 查看。
 - 供应商凭据仅由后端在任务执行时解密使用，不会发送给浏览器或写入任务日志。

@@ -69,7 +69,7 @@ export interface ProviderQuotaItem {
   official: {
     dailyUsed: number; dailyRemaining: number; dailyTotal: number;
     dailyFileUsed: number; dailyFileLimit: number; totalUsed: number;
-    isPro: boolean; versions: Record<string, string>; overQuota: boolean;
+    isPro: boolean; versions: Record<string, string>; overQuota: boolean; overQuotaPages: number;
   } | null;
   local: { totalJobs: number; todayJobs: number; totalPages: number; todayPages: number };
   checkedAt: string;

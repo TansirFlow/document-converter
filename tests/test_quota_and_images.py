@@ -37,7 +37,22 @@ def test_parse_mineru_usage_from_official_status_payload():
         "isPro": False,
         "versions": {"pipeline": "pipeline3.4.5", "vlm": "vlm3.4.5"},
         "overQuota": False,
+        "overQuotaPages": 0,
     }
+
+    over = parse_mineru_usage({
+        "code": 0,
+        "data": {
+            "daily": {"used": 1020, "left": -20, "allow_file_num": 5000, "used_file_num": 102},
+            "total": {"used": 1565, "left": 0},
+            "version": {},
+            "is_pro": False,
+        },
+    })
+    assert over["dailyTotal"] == 1000
+    assert over["dailyRemaining"] == 0
+    assert over["overQuota"] is True
+    assert over["overQuotaPages"] == 20
 
 
 def test_admin_quota_endpoint_returns_provider_states(client):

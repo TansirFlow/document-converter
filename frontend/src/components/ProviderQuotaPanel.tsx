@@ -35,7 +35,7 @@ export default function ProviderQuotaPanel() {
   return (
     <section className="panel quota-panel">
       <div className="panel-title quota-panel__head">
-        <div><span className="eyebrow">PROVIDER QUOTAS</span><h2><Gauge size={19} /> 免费额度与用量</h2></div>
+        <div><span className="eyebrow">PROVIDER QUOTAS</span><h2><Gauge size={19} /> 每日额度与用量</h2></div>
         <div className="quota-panel__actions">
           {snapshot && <span className="panel-meta">更新于 {formatDate(snapshot.checkedAt)}</span>}
           <button className="button button--subtle button--small" onClick={() => void load(true)} disabled={refreshing || loading}>
@@ -52,7 +52,7 @@ export default function ProviderQuotaPanel() {
           {snapshot.items.map((item) => <QuotaCard key={item.provider} item={item} />)}
         </div>
       ) : null}
-      <div className="quota-footnote">官方免费额度会随供应商政策调整；MinerU 用量通过官方 <code>/api/v4/extract/status</code> 实时读取，PaddleOCR 当前仅显示本站任务统计，不推测或伪造官方余额。</div>
+      <div className="quota-footnote">MinerU 的 1,000 页/日是最高优先级解析额度，并非每日只能处理 1,000 页；超出后仍可继续，但优先级降低。用量通过官方 <code>/api/v4/extract/status</code> 实时读取。PaddleOCR 当前仅显示本站任务统计，不推测或伪造官方余额。</div>
     </section>
   );
 }
@@ -75,16 +75,16 @@ function QuotaCard({ item }: { item: ProviderQuotaItem }) {
       {official ? (
         <>
           <div className="quota-meter">
-            <div className="quota-meter__top"><span>今日官方页数额度</span><strong>{used.toLocaleString()} <small>/ {total.toLocaleString()} 页</small></strong></div>
+            <div className="quota-meter__top"><span>今日最高优先级解析额度</span><strong>{used.toLocaleString()} <small>/ {total.toLocaleString()} 页</small></strong></div>
             <div className="quota-track"><i style={{ width: `${percent}%` }} /></div>
-            <div className="quota-meter__bottom"><span>已使用 {percent}%</span><span className={remaining === 0 ? 'danger' : ''}>剩余 {remaining.toLocaleString()} 页</span></div>
+            <div className="quota-meter__bottom"><span>已使用 {percent}%</span><span className={remaining === 0 ? 'danger' : ''}>高优先级剩余 {remaining.toLocaleString()} 页</span></div>
           </div>
           <div className="quota-metrics">
             <div><small>今日文件数</small><strong>{(official.dailyFileUsed || 0).toLocaleString()} / {(official.dailyFileLimit || 0).toLocaleString()}</strong></div>
             <div><small>累计解析页数</small><strong>{official.totalUsed.toLocaleString()}</strong></div>
-            <div><small>当前权益</small><strong>{official.isPro ? 'Pro 优先额度' : '免费额度'}</strong></div>
+            <div><small>当前权益</small><strong>{official.isPro ? 'Pro 优先额度' : '基础优先级'}</strong></div>
           </div>
-          {official.overQuota && <div className="quota-alert">今日优先额度已用完，MinerU 仍可能继续解析，但新任务会进入普通队列。</div>}
+          {official.overQuota && <div className="quota-alert">今日已超出最高优先级额度 {official.overQuotaPages.toLocaleString()} 页。MinerU 仍可继续解析，但新任务会按官方策略进入普通队列。</div>}
           {versions.length > 0 && <div className="quota-version">{versions.map(([key, value]) => <span key={key}><b>{key}</b>{value}</span>)}</div>}
         </>
       ) : (

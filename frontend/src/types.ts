@@ -63,6 +63,21 @@ export interface AdminOverview {
   recentJobs: Job[]; recentUsers: (User & { jobCount: number })[];
 }
 
+export interface ProviderQuotaItem {
+  provider: string; name: string; source: string; status: 'ok' | 'unsupported' | 'unconfigured' | 'error'; message: string;
+  cached?: boolean; externalUrl?: string;
+  official: {
+    dailyUsed: number; dailyRemaining: number; dailyTotal: number;
+    dailyFileUsed: number; dailyFileLimit: number; totalUsed: number;
+    isPro: boolean; versions: Record<string, string>; overQuota: boolean;
+  } | null;
+  local: { totalJobs: number; todayJobs: number; totalPages: number; todayPages: number };
+  checkedAt: string;
+}
+export interface QuotaSnapshot {
+  items: ProviderQuotaItem[]; cacheTtlSeconds: number; checkedAt: string;
+}
+
 export interface PdfPageInfo {
   index: number; widthPt: number; heightPt: number; widthMm: number; heightMm: number; rotation: number;
 }

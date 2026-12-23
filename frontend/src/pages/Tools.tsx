@@ -2,11 +2,12 @@ import { useMemo, useRef, useState, type DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   ArrowDown, ArrowRight, ArrowUp, Combine, Crop, FileMinus, FileOutput, FileText, GripVertical, LayoutGrid,
-  LoaderCircle, RotateCw, Scissors, UploadCloud, X,
+  LoaderCircle, RotateCw, ScanText, Scissors, UploadCloud, X,
 } from 'lucide-react';
 import { pdfApi } from '../api';
 import { PageHeader, formatBytes } from '../components/ui';
 import type { PdfInspectResult } from '../types';
+import ImageRecognizer from './ImageRecognizer';
 import CropDesigner from './pdf/CropDesigner';
 import DeleteDesigner from './pdf/DeleteDesigner';
 import ExtractDesigner from './pdf/ExtractDesigner';
@@ -43,6 +44,7 @@ export default function ToolsPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [outputName, setOutputName] = useState('merged.pdf');
+  const [toolboxMode, setToolboxMode] = useState<'pdf' | 'recognition'>('pdf');
   const currentOp = OPS.find((item) => item.id === operation)!;
   const firstInspection = files[0]?.inspection;
   const inspecting = files.some((item) => !item.inspection && !item.error);
@@ -112,7 +114,12 @@ export default function ToolsPage() {
 
   return (
     <div className="page-stack pdf-tools-page">
-      <PageHeader eyebrow="VISUAL PDF STUDIO" title="可视化 PDF 工具箱" description="在真实页面缩略图上拖拽、点选和预览：合并、拆分、裁切、旋转、提取、删除与页面整理都在浏览器里所见即所得。" />
+      <PageHeader eyebrow="DOCUMENT WORKBENCH" title="文档工具箱" description="既可以在真实 PDF 页面上可视化编辑，也可以上传图片或 PDF，选择 MinerU / PaddleOCR 完成文字提取、文档解析与 Word 导出。" />
+      <div className="toolbox-mode-switch">
+        <button className={toolboxMode === 'pdf' ? 'active' : ''} onClick={() => setToolboxMode('pdf')}><Scissors size={18} /><div><strong>PDF 编辑与整理</strong><small>合并、拆分、裁切、旋转、提取、删除与页面整理</small></div></button>
+        <button className={toolboxMode === 'recognition' ? 'active' : ''} onClick={() => setToolboxMode('recognition')}><ScanText size={18} /><div><strong>图片识别与文字提取</strong><small>PNG / JPG / PDF → OCR 文字、Markdown 或 Word</small></div></button>
+      </div>
+      {toolboxMode === 'recognition' ? <ImageRecognizer /> : <>
       <div className="tool-op-grid">
         {OPS.map((item) => <button key={item.id} className={`tool-op ${operation === item.id ? 'active' : ''}`} onClick={() => resetForOperation(item.id)}><span>{item.icon}</span><div><strong>{item.name}</strong><small>{item.desc}</small></div></button>)}
       </div>
@@ -186,6 +193,7 @@ export default function ToolsPage() {
           <div className="visual-safety-note"><strong>本地处理</strong><span>预览由服务器 pdfium 渲染，PDF 操作由本地 pypdf 完成；文件不会发送给 MinerU 或 PaddleOCR。</span></div>
         </aside>
       </div>
+      </>}
     </div>
   );
 }

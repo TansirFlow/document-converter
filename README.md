@@ -18,13 +18,14 @@
 - **统一任务系统**：异步提交、实时进度轮询、取消任务、失败原因、历史记录、分页 / 搜索 / 状态筛选、结果资源鉴权下载。
 - **管理后台**：站点数据总览、14 天任务趋势、供应商分布、模型调用统计、用户管理（可手动创建用户、设置角色与启停账户）、全站任务、操作审计日志。
 - **供应商配置热更新**：管理员可在后台修改 Base URL、启停供应商、逐模型启停、更新 API Key / Token 并测试连通性与鉴权。密钥使用服务端主密钥加密保存，接口只返回掩码。
-- **可视化 PDF 工具箱**：
+- **文档工具箱（PDF 编辑 + 图片识别）**：
   - 服务端使用 pypdfium2 串行安全渲染真实 PDF 页面；浏览器按视口懒加载、并发限流并自动重试，按用户权限隔离且 24 小时后过期。
   - 拆分：直接点击页面之间的位置插入或取消剪刀分隔线，也可按每 N 页或逐页快速分隔。
   - 裁切：在真实页面画布上拖动裁切框，通过 8 个边角手柄调整范围，毫米参数实时同步。
   - 旋转 / 提取 / 删除：点击页面缩略图选择，实时显示旋转方向、输出顺序和删除标记。
   - 页面整理：支持拖拽卡片重排、逐页旋转、删除、反转顺序与插入空白页。
   - 所有 PDF 操作都在服务器本地完成，结果纳入用户任务记录、权限校验和下载体系。
+  - 图片识别与文字提取：在同一个工具箱中上传 PNG / JPG / WEBP / BMP / TIF 或 PDF，按“文字提取 / 文档结构识别 / 转 Word”选择 MinerU 或 PaddleOCR 对应模型，批量最多 5 个文件并生成独立任务。
 
 ## 技术栈
 
@@ -49,6 +50,7 @@ app/
     result_parser.py      MinerU ZIP / Agent Markdown / Paddle JSON 归一化
     pdf_tools.py          合并、拆分、裁切、旋转、提取、删除与页面整理
     docx_export.py        Markdown / 识别结果导出为可编辑 DOCX
+    quota.py              供应商免费额度与站内用量查询
     providers/
       mineru.py paddle.py 供应商协议适配器
 frontend/                 React 单页应用
@@ -128,4 +130,5 @@ docker compose up -d --build
 - **MinerU 精准解析**：上传文件先申请签名 URL（`/api/v4/file-urls/batch`）后 PUT 上传；URL 模式调用 `/api/v4/extract/task`；完成后下载 ZIP 并安全解压、重写图片地址。
 - **MinerU Agent 轻量解析**：`/api/v1/agent/parse/file` 或 `/api/v1/agent/parse/url`，完成后下载 Markdown。
 - **PaddleOCR**：文件以 multipart 提交、URL 以 JSON 提交到 `/api/v2/ocr/jobs`；轮询任务到 `done` 后下载 JSON，提取 `layoutParsingResults` 或 `ocrResults`，缓存可视化图片并归一化。 PaddleOCR 官方任务接口不返回 Word；勾选“生成 Word 文档”后由本站将归一化 Markdown 转成 DOCX。
+- **额度查询**：MinerU 通过官方 `/api/v4/extract/status` 读取每日及累计页数；PaddleOCR 官方任务 API 未开放额度接口，后台显示本站任务统计并引导到 AI Studio 查看。
 - 供应商凭据仅由后端在任务执行时解密使用，不会发送给浏览器或写入任务日志。

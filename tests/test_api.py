@@ -1,6 +1,15 @@
 from __future__ import annotations
 
+import io
+
+from PIL import Image
 from conftest import csrf_headers, login, login_admin
+
+
+def png_bytes() -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", (32, 32), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 def test_public_endpoints(client):
@@ -156,7 +165,7 @@ def test_job_validation_lifecycle_and_isolation(client):
             "input_mode": "upload",
             "options": "{}",
         },
-        files={"file": ("scan.png", b"\x89PNG\r\n\x1a\n" + b"0" * 128, "image/png")},
+        files={"file": ("scan.png", png_bytes(), "image/png")},
         headers=csrf_headers(csrf),
     )
     assert upload.status_code == 200, upload.text

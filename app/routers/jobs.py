@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlparse
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from PIL import Image
 from pypdf import PdfReader
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -29,6 +30,7 @@ from ..services.result_parser import build_bundle_zip
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 PAGE_RANGE_AGENT_RE = re.compile(r"^\s*\d+\s*(?:-\s*\d+)?\s*$")
 PAGE_RANGE_GENERAL_RE = re.compile(r"^[0-9,\-\s]+$")
+IMAGE_UPLOAD_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff"}
 
 
 def _option_default(option: dict[str, Any]) -> Any:
@@ -254,6 +256,13 @@ async def create_job(
                 max_pages = feature_def.get("max_pages")
                 if max_pages and page_count > int(max_pages):
                     raise HTTPException(status_code=400, detail=f"该识别类型最多支持 {max_pages} 页，当前 PDF 共 {page_count} 页")
+            elif ext in IMAGE_UPLOAD_EXTENSIONS:
+                try:
+                    with Image.open(target) as image:
+                        image.verify()
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail="无法读取图片文件，文件可能已损坏") from exc
+                page_count = 1
             stored_rel = f"uploads/{job_id}/source.{ext}"
         except Exception:
             if job_dir.exists():

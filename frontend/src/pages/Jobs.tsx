@@ -29,7 +29,7 @@ export default function JobsPage() {
       <PageHeader eyebrow="TASK HISTORY" title="任务记录" description="查看所有识别任务的进度、结果与下载文件。" actions={<Link to="/app/new" className="button button--primary"><Plus size={17} /> 新建识别</Link>} />
       <div className="filter-bar panel">
         <form className="search-box" onSubmit={(e) => { e.preventDefault(); setPage(1); setQuery(searchInput.trim()); }}><Search size={17} /><input value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="搜索文件名、模型或任务 ID" /><button type="submit">搜索</button></form>
-        <select value={provider} onChange={(e) => { setProvider(e.target.value); setPage(1); }}><option value="">全部供应商</option><option value="mineru">MinerU</option><option value="paddle">PaddleOCR</option><option value="local">PDF 工具箱</option></select>
+        <select value={provider} onChange={(e) => { setProvider(e.target.value); setPage(1); }}><option value="">全部供应商</option><option value="mineru">MinerU</option><option value="paddle">PaddleOCR</option><option value="local">文档工具箱</option></select>
         <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}><option value="">全部状态</option><option value="queued">排队中</option><option value="processing">识别中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select>
         <button className="icon-button" type="button" onClick={load} title="刷新"><RefreshCw size={17} /></button>
       </div>

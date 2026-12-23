@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Activity, ArrowRight, CheckCircle2, Clock3, Database, FileStack, UsersRound } from 'lucide-react';
 import { adminApi } from '../../api';
+import ProviderQuotaPanel from '../../components/ProviderQuotaPanel';
 import { PageLoading, ProviderMark, StatusBadge, featureLabel, formatBytes, formatDate, formatDuration } from '../../components/ui';
 import type { AdminOverview } from '../../types';
 
@@ -19,6 +20,7 @@ export default function AdminOverviewPage() {
   return (
     <div className="admin-page-stack">
       <div className="admin-kpis">{kpis.map((k) => <div className="admin-kpi panel" key={k.label}><span className={`stat-card__icon stat-card__icon--${k.tone}`}>{k.icon}</span><div><small>{k.label}</small><strong>{k.value}</strong><p>{k.hint}</p></div></div>)}</div>
+      <ProviderQuotaPanel />
       <div className="admin-two-col">
         <section className="panel chart-panel">
           <div className="panel-title"><div><span className="eyebrow">LAST 14 DAYS</span><h2><Activity size={18} /> 任务趋势</h2></div><span className="panel-meta">每日提交量</span></div>

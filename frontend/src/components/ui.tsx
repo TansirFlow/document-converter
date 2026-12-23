@@ -61,7 +61,7 @@ export function ProviderMark({ provider, size = 'md' }: { provider: string; size
 
 export function ProviderName({ provider }: { provider: string }) {
   return (
-    <span className="provider-name"><ProviderMark provider={provider} size="sm" />{provider === 'mineru' ? 'MinerU' : provider === 'paddle' ? 'PaddleOCR' : 'PDF 工具箱'}</span>
+    <span className="provider-name"><ProviderMark provider={provider} size="sm" />{provider === 'mineru' ? 'MinerU' : provider === 'paddle' ? 'PaddleOCR' : '文档工具箱'}</span>
   );
 }
 

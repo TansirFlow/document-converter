@@ -1,5 +1,5 @@
 import type {
-  AccountOverview, AdminOverview, Job, JobResult, PdfInspectResult, ProviderAdmin, ProviderDef, SiteInfo, User,
+  AccountOverview, AdminOverview, Job, JobResult, PdfInspectResult, ProviderAdmin, ProviderDef, QuotaSnapshot, SiteInfo, User,
 } from './types';
 
 export class ApiError extends Error {
@@ -103,6 +103,7 @@ export const pdfApi = {
 
 export const adminApi = {
   overview: () => api.get<AdminOverview>('/api/admin/overview'),
+  quotas: (refresh = false) => api.get<QuotaSnapshot>(`/api/admin/quotas?refresh=${refresh ? 'true' : 'false'}`),
   createUser: (payload: { email: string; name: string; password: string; role: 'user' | 'admin'; isActive: boolean }) => api.post<{ user: User }>('/api/admin/users', payload),
   users: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();

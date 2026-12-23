@@ -20,6 +20,7 @@ from ..models import AuditLog, AuthSession, ProviderConfig, RecognitionJob, Syst
 from ..schemas import AdminUserCreateRequest, ProviderUpdateRequest, SystemSettingsRequest, TestProviderRequest, UserStatusRequest
 from ..security import decrypt_secret, encrypt_secret, hash_password, iso_dt, mask_api_key_encrypted, validate_email, validate_password
 from ..serializers import job_public, user_public
+from ..services.quota import admin_quota_snapshot
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -150,7 +151,7 @@ def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depends(ge
         {"provider": key[0], "feature": key[1], "model": key[2], "status": key[3], "count": count}
         for key, count in provider_counter.most_common()
     ]
-    provider_names = {"mineru": "MinerU", "paddle": "PaddleOCR", "local": "PDF 工具箱"}
+    provider_names = {"mineru": "MinerU", "paddle": "PaddleOCR", "local": "文档工具箱"}
     provider_summary = [
         {
             "provider": provider,
@@ -285,6 +286,15 @@ def list_all_jobs(
     total = db.scalar(count_query) or 0
     rows = db.scalars(base.order_by(RecognitionJob.created_at.desc()).offset((page - 1) * page_size).limit(page_size)).all()
     return {"total": int(total), "page": page, "pageSize": page_size, "items": [job_public(job, include_user=True) for job in rows]}
+
+
+@router.get("/quotas")
+async def provider_quotas(
+    refresh: bool = Query(default=False),
+    _ctx: AuthContext = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    return await admin_quota_snapshot(db, refresh=refresh)
 
 
 @router.get("/providers")

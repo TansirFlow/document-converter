@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, KeyRound, PlugZap, Save, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { adminApi } from '../../api';
+import ProviderQuotaPanel from '../../components/ProviderQuotaPanel';
 import { PageLoading, ProviderMark } from '../../components/ui';
 import type { ProviderAdmin } from '../../types';
 
@@ -12,6 +13,7 @@ export default function AdminProvidersPage() {
   return (
     <div className="admin-page-stack">
       <div className="notice notice--info"><ShieldCheck size={18} /><span>供应商密钥使用服务端主密钥加密保存，页面只显示掩码。更新密钥时留空即可保留原值，任何明文都不会返回给浏览器。</span></div>
+      <ProviderQuotaPanel />
       {items.map((item) => <ProviderEditor key={item.provider} initial={item} />)}
     </div>
   );

@@ -50,7 +50,7 @@ const userNav = [
   { to: '/app', end: true, label: '工作台', icon: <LayoutDashboard size={18} /> },
   { to: '/app/new', label: '新建识别', icon: <FilePlus2 size={18} /> },
   { to: '/app/jobs', label: '任务记录', icon: <FileClock size={18} /> },
-  { to: '/app/tools', label: 'PDF 工具箱', icon: <Scissors size={18} /> },
+  { to: '/app/tools', label: '文档工具箱', icon: <Scissors size={18} /> },
   { to: '/app/account', label: '账户中心', icon: <UserRound size={18} /> },
 ];
 const adminNav = [
@@ -78,7 +78,7 @@ function AppShell() {
       </aside>
       {mobileOpen && <div className="sidebar-overlay" onClick={() => setMobileOpen(false)} />}
       <div className="app-main-wrap">
-        <header className="topbar"><div className="topbar__left"><button className="mobile-menu" onClick={() => setMobileOpen(true)}><Menu size={21} /></button><div className="topbar__crumb"><span>页流工作台</span><ChevronRight size={13} /><strong>{location.pathname.startsWith('/admin') ? '管理后台' : location.pathname === '/app/new' ? '新建识别' : location.pathname.startsWith('/app/jobs') ? '任务记录' : location.pathname.startsWith('/app/account') ? '账户中心' : location.pathname.startsWith('/app/tools') ? 'PDF 工具箱' : '工作台'}</strong></div></div><div className="topbar__right"><span className="topbar__status"><i /> 服务运行中</span><span className="topbar__user">{user?.email}</span></div></header>
+        <header className="topbar"><div className="topbar__left"><button className="mobile-menu" onClick={() => setMobileOpen(true)}><Menu size={21} /></button><div className="topbar__crumb"><span>页流工作台</span><ChevronRight size={13} /><strong>{location.pathname.startsWith('/admin') ? '管理后台' : location.pathname === '/app/new' ? '新建识别' : location.pathname.startsWith('/app/jobs') ? '任务记录' : location.pathname.startsWith('/app/account') ? '账户中心' : location.pathname.startsWith('/app/tools') ? '文档工具箱' : '工作台'}</strong></div></div><div className="topbar__right"><span className="topbar__status"><i /> 服务运行中</span><span className="topbar__user">{user?.email}</span></div></header>
         <main className="app-main"><Outlet /></main>
       </div>
     </div>

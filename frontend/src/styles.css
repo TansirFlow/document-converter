@@ -1062,3 +1062,8 @@ h1,h2,h3 { letter-spacing:-.025em; }
   .recognition-subtitle { align-items: flex-start; flex-wrap: wrap; }
   .recognition-subtitle small { width: 100%; margin-left: 21px; }
 }
+.provider-fields .field--wide { grid-column: 1 / -1; }
+.quota-card--manual .quota-status-pill { color: var(--blue); background: var(--blue-soft); border-color: #c2dce9; }
+.quota-card--manual .quota-track i { background: linear-gradient(90deg, var(--blue), #68b1cb); }
+.quota-external { margin-top: 9px; text-align: right; font-size: 9.5px; }
+.quota-external a { display: inline-flex; align-items: center; gap: 3px; color: var(--blue); font-weight: 700; }

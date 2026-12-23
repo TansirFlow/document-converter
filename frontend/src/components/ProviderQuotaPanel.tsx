@@ -6,6 +6,7 @@ import { ProviderMark, formatDate } from './ui';
 
 const STATUS_LABEL: Record<string, string> = {
   ok: '官方接口已连通',
+  manual: '管理员手动配置',
   unsupported: '官方 API 未开放查询',
   unconfigured: '尚未配置凭证',
   error: '额度查询失败',
@@ -52,17 +53,19 @@ export default function ProviderQuotaPanel() {
           {snapshot.items.map((item) => <QuotaCard key={item.provider} item={item} />)}
         </div>
       ) : null}
-      <div className="quota-footnote">MinerU 的 1,000 页/日是最高优先级解析额度，并非每日只能处理 1,000 页；超出后仍可继续，但优先级降低。用量通过官方 <code>/api/v4/extract/status</code> 实时读取。PaddleOCR 当前仅显示本站任务统计，不推测或伪造官方余额。</div>
+      <div className="quota-footnote">MinerU 的 1,000 页/日是最高优先级解析额度，并非每日只能处理 1,000 页；超出后仍可继续，但优先级降低，用量通过官方 <code>/api/v4/extract/status</code> 读取。PaddleOCR 使用管理员手动配置的每日额度，估算仅统计本站已完成任务，不包含官网或其他工具消耗。</div>
     </section>
   );
 }
 
 function QuotaCard({ item }: { item: ProviderQuotaItem }) {
   const official = item.official;
-  const total = official?.dailyTotal || 0;
-  const used = official?.dailyUsed || 0;
-  const percent = total > 0 ? Math.min(100, Math.round(used * 100 / total)) : 0;
-  const remaining = official?.dailyRemaining || 0;
+  const manual = item.manual;
+  const manualMode = !official && Boolean(manual);
+  const total = official?.dailyTotal || manual?.dailyTotal || 0;
+  const used = official ? official.dailyUsed : manual ? manual.siteTodayUsed : 0;
+  const remaining = official ? official.dailyRemaining : manual ? manual.siteTodayRemaining : 0;
+  const percent = manual ? Math.min(100, Math.round(manual.siteUsagePercent)) : total > 0 ? Math.min(100, Math.round(used * 100 / total)) : 0;
   const versions = Object.entries(official?.versions || {});
   const low = total > 0 && remaining <= Math.max(20, Math.round(total * 0.1));
   return (
@@ -86,6 +89,21 @@ function QuotaCard({ item }: { item: ProviderQuotaItem }) {
           </div>
           {official.overQuota && <div className="quota-alert">今日已超出最高优先级额度 {official.overQuotaPages.toLocaleString()} 页。MinerU 仍可继续解析，但新任务会按官方策略进入普通队列。</div>}
           {versions.length > 0 && <div className="quota-version">{versions.map(([key, value]) => <span key={key}><b>{key}</b>{value}</span>)}</div>}
+        </>
+      ) : manualMode && manual ? (
+        <>
+          <div className="quota-meter">
+            <div className="quota-meter__top"><span>本站今日用量 / 手动每日额度</span><strong>{used.toLocaleString()} <small>/ {total.toLocaleString()} 页</small></strong></div>
+            <div className="quota-track"><i style={{ width: `${percent}%` }} /></div>
+            <div className="quota-meter__bottom"><span>按站内任务估算已用 {percent}%</span><span className={remaining === 0 ? 'danger' : ''}>估算剩余 {remaining.toLocaleString()} 页</span></div>
+          </div>
+          <div className="quota-metrics">
+            <div><small>管理员配置额度</small><strong>{total.toLocaleString()} 页/日</strong></div>
+            <div><small>本站今日已完成</small><strong>{used.toLocaleString()} 页</strong></div>
+            <div><small>统计范围</small><strong>仅本站任务</strong></div>
+          </div>
+          <div className="quota-alert">官方接口不提供实时用量；估算剩余只扣除本站今日已完成页数，不包含官网在线解析、其他工具或其他服务器消耗。</div>
+          {item.externalUrl && <div className="quota-external"><a href={item.externalUrl} target="_blank" rel="noreferrer">在 AI Studio 查看官方用量 <ExternalLink size={12} /></a></div>}
         </>
       ) : (
         <div className={`quota-message ${item.status === 'error' ? 'quota-message--error' : ''}`}>

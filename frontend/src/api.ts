@@ -117,7 +117,7 @@ export const adminApi = {
     return api.get<{ total: number; page: number; pageSize: number; items: Job[] }>(`/api/admin/jobs?${qs.toString()}`);
   },
   providers: () => api.get<{ items: ProviderAdmin[] }>('/api/admin/providers'),
-  updateProvider: (provider: string, payload: { enabled: boolean; baseUrl: string; apiKey?: string | null; clearApiKey?: boolean; disabledModels: string[] }) =>
+  updateProvider: (provider: string, payload: { enabled: boolean; baseUrl: string; apiKey?: string | null; clearApiKey?: boolean; disabledModels: string[]; manualDailyQuotaPages?: number }) =>
     api.put<{ provider: ProviderAdmin }>(`/api/admin/providers/${provider}`, payload),
   testProvider: (provider: string, baseUrl?: string, apiKey?: string) =>
     api.post<{ ok: boolean; message: string }>(`/api/admin/providers/${provider}/test`, { baseUrl, apiKey }),

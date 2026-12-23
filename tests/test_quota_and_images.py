@@ -63,9 +63,46 @@ def test_admin_quota_endpoint_returns_provider_states(client):
     items = {item["provider"]: item for item in data["items"]}
     assert set(items) == {"mineru", "paddle"}
     assert {"totalJobs", "todayJobs", "totalPages", "todayPages"} <= set(items["mineru"]["local"])
-    assert items["paddle"]["status"] in {"unsupported", "unconfigured"}
+    assert items["paddle"]["status"] in {"manual", "unsupported", "unconfigured"}
     assert items["paddle"]["official"] is None
+    if items["paddle"]["status"] == "manual":
+        assert items["paddle"]["manual"]["dailyTotal"] == 20_000
     assert "api_key" not in str(data).lower()
+
+
+def test_paddle_manual_daily_quota_can_be_updated_from_admin(client):
+    _, csrf = login_admin(client)
+    providers = client.get("/api/admin/providers").json()["items"]
+    paddle = next(item for item in providers if item["provider"] == "paddle")
+    assert paddle["manualDailyQuotaPages"] == 20_000
+    updated = client.put(
+        "/api/admin/providers/paddle",
+        json={
+            "enabled": paddle["enabled"],
+            "baseUrl": paddle["baseUrl"],
+            "disabledModels": paddle["disabledModels"],
+            "manualDailyQuotaPages": 25_500,
+        },
+        headers=csrf_headers(csrf),
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["provider"]["manualDailyQuotaPages"] == 25_500
+    snapshot = client.get("/api/admin/quotas").json()
+    quota = next(item for item in snapshot["items"] if item["provider"] == "paddle")
+    if quota["status"] == "manual":
+        assert quota["manual"]["dailyTotal"] == 25_500
+    restore = client.put(
+        "/api/admin/providers/paddle",
+        json={
+            "enabled": paddle["enabled"],
+            "baseUrl": paddle["baseUrl"],
+            "disabledModels": paddle["disabledModels"],
+            "manualDailyQuotaPages": 20_000,
+        },
+        headers=csrf_headers(csrf),
+    )
+    assert restore.status_code == 200
+    assert restore.json()["provider"]["manualDailyQuotaPages"] == 20_000
 
 
 def test_image_upload_is_validated_and_creates_recognition_job(client):

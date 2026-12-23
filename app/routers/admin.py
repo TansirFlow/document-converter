@@ -20,7 +20,7 @@ from ..models import AuditLog, AuthSession, ProviderConfig, RecognitionJob, Syst
 from ..schemas import AdminUserCreateRequest, ProviderUpdateRequest, SystemSettingsRequest, TestProviderRequest, UserStatusRequest
 from ..security import decrypt_secret, encrypt_secret, hash_password, iso_dt, mask_api_key_encrypted, validate_email, validate_password
 from ..serializers import job_public, user_public
-from ..services.quota import admin_quota_snapshot
+from ..services.quota import admin_quota_snapshot, manual_daily_quota_pages
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -66,6 +66,7 @@ def _provider_admin_view(config: ProviderConfig) -> dict[str, Any]:
         "hasKey": bool(config.api_key_encrypted),
         "maskedKey": mask_api_key_encrypted(config.api_key_encrypted),
         "disabledModels": sorted(disabled),
+        "manualDailyQuotaPages": manual_daily_quota_pages(config),
         "models": models,
         "updatedAt": iso_dt(config.updated_at),
     }
@@ -324,7 +325,13 @@ def update_provider(
     disabled = sorted(set(payload.disabled_models) & valid_keys)
     config.enabled = payload.enabled
     config.base_url = base_url
-    config.settings_json = json.dumps({"disabled_models": disabled}, ensure_ascii=False)
+    settings_state = provider_models_state(config).get("raw")
+    if not isinstance(settings_state, dict):
+        settings_state = {}
+    settings_state["disabled_models"] = disabled
+    if provider == "paddle" and payload.manual_daily_quota_pages is not None:
+        settings_state["manual_daily_quota_pages"] = int(payload.manual_daily_quota_pages)
+    config.settings_json = json.dumps(settings_state, ensure_ascii=False)
     key_changed = False
     if payload.api_key is not None and payload.api_key.strip():
         config.api_key_encrypted = encrypt_secret(payload.api_key.strip())
@@ -334,7 +341,13 @@ def update_provider(
         key_changed = True
     config.updated_by = ctx.user.id
     config.updated_at = utcnow()
-    _audit(db, ctx, request, "admin.provider.update", "provider", provider, {"enabled": config.enabled, "baseUrl": base_url, "keyChanged": key_changed, "disabledModels": disabled})
+    _audit(db, ctx, request, "admin.provider.update", "provider", provider, {
+        "enabled": config.enabled,
+        "baseUrl": base_url,
+        "keyChanged": key_changed,
+        "disabledModels": disabled,
+        "manualDailyQuotaPages": manual_daily_quota_pages(config) if provider == "paddle" else None,
+    })
     db.commit()
     return {"provider": _provider_admin_view(config)}
 

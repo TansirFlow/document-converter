@@ -24,6 +24,7 @@ function ProviderEditor({ initial }: { initial: ProviderAdmin }) {
   const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
+  const [manualDailyQuota, setManualDailyQuota] = useState(initial.provider === 'paddle' ? String(initial.manualDailyQuotaPages ?? 20000) : '');
   const [clearKey, setClearKey] = useState(false);
   const [disabled, setDisabled] = useState<string[]>(initial.disabledModels);
   const [maskedKey, setMaskedKey] = useState(initial.maskedKey);
@@ -35,7 +36,12 @@ function ProviderEditor({ initial }: { initial: ProviderAdmin }) {
   const save = async () => {
     setBusy('save'); setFeedback(null);
     try {
-      const res = await adminApi.updateProvider(initial.provider, { enabled, baseUrl, apiKey: apiKey.trim() || undefined, clearApiKey: clearKey, disabledModels: disabled });
+      const manualQuota = Number(manualDailyQuota);
+      if (initial.provider === 'paddle' && (!Number.isFinite(manualQuota) || manualQuota < 1)) {
+        setFeedback({ ok: false, text: '请输入有效的每日额度（至少 1 页）' }); return;
+      }
+      const res = await adminApi.updateProvider(initial.provider, { enabled, baseUrl, apiKey: apiKey.trim() || undefined, clearApiKey: clearKey, disabledModels: disabled, manualDailyQuotaPages: initial.provider === 'paddle' ? manualQuota : undefined });
+      if (initial.provider === 'paddle') setManualDailyQuota(res.provider.manualDailyQuotaPages != null ? String(res.provider.manualDailyQuotaPages) : String(manualQuota));
       setMaskedKey(res.provider.maskedKey); setHasKey(res.provider.hasKey); setApiKey(''); setClearKey(false);
       setFeedback({ ok: true, text: '配置已保存并立即生效' });
     } catch (err) { setFeedback({ ok: false, text: err instanceof Error ? err.message : '保存失败' }); } finally { setBusy(''); }
@@ -58,6 +64,7 @@ function ProviderEditor({ initial }: { initial: ProviderAdmin }) {
         <div className="provider-fields">
           <label className="field"><span>API Base URL</span><input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://..." spellCheck={false} /><small>用于调整供应商接口地址。除非供应商变更域名，否则不要修改。</small></label>
           <label className="field"><span>API Key / Token {hasKey && <em className="configured-pill"><CheckCircle2 size={12} /> 已加密保存</em>}</span><div className="secret-input"><KeyRound size={16} /><input type={showKey ? 'text' : 'password'} value={apiKey} onChange={(e) => { setApiKey(e.target.value); setClearKey(false); }} placeholder={hasKey ? `当前：${maskedKey}（留空保持不变）` : '尚未配置，请输入密钥'} autoComplete="new-password" /><button type="button" onClick={() => setShowKey((v) => !v)}>{showKey ? <EyeOff size={16} /> : <Eye size={16} />}</button></div>{hasKey && <label className="check-line"><input type="checkbox" checked={clearKey} onChange={(e) => { setClearKey(e.target.checked); if (e.target.checked) setApiKey(''); }} />清空已保存的密钥</label>}</label>
+          {initial.provider === 'paddle' && <label className="field field--wide"><span>每日额度（页） <em className="configured-pill">手动配置</em></span><input type="number" min={1} max={10000000} step={1} value={manualDailyQuota} onChange={(e) => setManualDailyQuota(e.target.value)} placeholder="20000" /><small>官方 API 不返回实时额度；后台会用该额度与本站今日已完成页数计算用量比例和估算剩余，不包含官网或其他工具的消耗。</small></label>}
         </div>
         <div className="provider-actions"><button className="button button--secondary" onClick={test} disabled={busy !== '' || clearKey}><PlugZap size={16} />{busy === 'test' ? '测试中…' : '测试连接与鉴权'}</button><button className="button button--primary" onClick={save} disabled={busy !== ''}><Save size={16} />{busy === 'save' ? '保存中…' : '保存配置'}</button></div>
       </div>

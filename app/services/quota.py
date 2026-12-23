@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import time
 from typing import Any
 
@@ -14,6 +15,29 @@ from ..security import decrypt_secret, iso_dt
 
 QUOTA_CACHE_TTL_SECONDS = 60
 _MINERU_QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+DEFAULT_PADDLE_DAILY_QUOTA = 20_000
+MAX_MANUAL_DAILY_QUOTA = 10_000_000
+
+
+def manual_daily_quota_pages(config: ProviderConfig | None) -> int | None:
+    if not config:
+        return None
+    try:
+        state = json.loads(config.settings_json or "{}")
+    except (TypeError, json.JSONDecodeError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    if "manual_daily_quota_pages" in state:
+        raw = state.get("manual_daily_quota_pages")
+        if isinstance(raw, bool):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if 0 < value <= MAX_MANUAL_DAILY_QUOTA else None
+    return DEFAULT_PADDLE_DAILY_QUOTA if config.provider == "paddle" else None
 
 
 def parse_mineru_usage(payload: dict[str, Any]) -> dict[str, Any]:
@@ -91,18 +115,29 @@ async def _mineru_quota(config: ProviderConfig | None, *, refresh: bool) -> dict
 
 
 def _paddle_quota(config: ProviderConfig | None) -> dict[str, Any]:
-    message = (
-        "PaddleOCR 官方任务 API 暂未开放额度查询接口，当前 API Key 无法读取 AI Studio 网页中的剩余额度。"
-        "卡片中的本站统计来自本系统任务记录；如需查看官方额度，请登录飞桨 AI Studio 的 PaddleOCR 页面。"
-    )
-    return {
+    base = {
         "provider": "paddle",
         "name": "PaddleOCR",
-        "source": "official_api",
-        "status": "unsupported" if config and config.api_key_encrypted else "unconfigured",
-        "message": message if config and config.api_key_encrypted else "尚未配置 PaddleOCR Access Token",
         "official": None,
+        "manual": None,
         "externalUrl": "https://aistudio.baidu.com/paddleocr",
+    }
+    if not config or not config.api_key_encrypted:
+        return {**base, "source": "manual_config", "status": "unconfigured", "message": "尚未配置 PaddleOCR Access Token"}
+    manual_limit = manual_daily_quota_pages(config)
+    if manual_limit:
+        return {
+            **base,
+            "source": "manual_config",
+            "status": "manual",
+            "message": "PaddleOCR 官方 API 不提供实时用量；当前使用管理员手动配置的每日额度，进度与剩余仅按本站已完成任务估算。",
+            "manual": {"dailyTotal": manual_limit},
+        }
+    return {
+        **base,
+        "source": "official_api",
+        "status": "unsupported",
+        "message": "PaddleOCR 官方任务 API 未开放额度查询接口，当前 API Key 无法读取 AI Studio 网页中的剩余额度。",
     }
 
 
@@ -136,7 +171,17 @@ async def admin_quota_snapshot(db: Session, *, refresh: bool = False) -> dict[st
         asyncio.to_thread(_paddle_quota, configs.get("paddle")),
     )
     for item in (mineru, paddle):
-        item["local"] = _local_stats(db, str(item["provider"]))
+        local = _local_stats(db, str(item["provider"]))
+        item["local"] = local
+        if item.get("manual"):
+            total = int(item["manual"].get("dailyTotal") or 0)
+            used = int(local.get("todayPages") or 0)
+            remaining = max(0, total - used)
+            item["manual"].update({
+                "siteTodayUsed": used,
+                "siteTodayRemaining": remaining,
+                "siteUsagePercent": min(100, round(used * 100 / total, 1)) if total else 0,
+            })
         item["checkedAt"] = iso_dt(utcnow())
     return {
         "items": [mineru, paddle],

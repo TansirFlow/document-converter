@@ -51,6 +51,7 @@ class ProviderUpdateRequest(APIModel):
     api_key: str | None = Field(default=None, max_length=500)
     clear_api_key: bool = False
     disabled_models: list[str] = Field(default_factory=list)
+    manual_daily_quota_pages: int | None = Field(default=None, ge=1, le=10_000_000)
 
 
 class TestProviderRequest(APIModel):

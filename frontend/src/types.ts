@@ -49,7 +49,7 @@ export interface AccountOverview {
   user: User; stats: { totalJobs: number; succeeded: number; failed: number; active: number; successRate: number }; recentJobs: Job[];
 }
 export interface ProviderAdmin {
-  provider: string; name: string; eyebrow: string; description: string; enabled: boolean; baseUrl: string; hasKey: boolean; maskedKey: string; disabledModels: string[];
+  provider: string; name: string; eyebrow: string; description: string; enabled: boolean; baseUrl: string; hasKey: boolean; maskedKey: string; disabledModels: string[]; manualDailyQuotaPages?: number | null;
   models: { key: string; provider: string; featureId: string; featureName: string; requiresToken: boolean; modelId: string; modelName: string; disabled: boolean }[];
   updatedAt?: string;
 }
@@ -64,12 +64,15 @@ export interface AdminOverview {
 }
 
 export interface ProviderQuotaItem {
-  provider: string; name: string; source: string; status: 'ok' | 'unsupported' | 'unconfigured' | 'error'; message: string;
+  provider: string; name: string; source: string; status: 'ok' | 'manual' | 'unsupported' | 'unconfigured' | 'error'; message: string;
   cached?: boolean; externalUrl?: string;
   official: {
     dailyUsed: number; dailyRemaining: number; dailyTotal: number;
     dailyFileUsed: number; dailyFileLimit: number; totalUsed: number;
     isPro: boolean; versions: Record<string, string>; overQuota: boolean; overQuotaPages: number;
+  } | null;
+  manual?: {
+    dailyTotal: number; siteTodayUsed: number; siteTodayRemaining: number; siteUsagePercent: number;
   } | null;
   local: { totalJobs: number; todayJobs: number; totalPages: number; todayPages: number };
   checkedAt: string;

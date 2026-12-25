@@ -20,6 +20,11 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_csv(name: str) -> tuple[str, ...]:
+    raw = os.getenv(name, "")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
     app_name: str
@@ -43,6 +48,9 @@ class Settings:
     paddle_token: str
     mineru_base_url: str
     paddle_base_url: str
+    allow_private_provider_hosts: bool = False
+    audit_log_retention_days: int = 180
+    trusted_proxy_ips: tuple[str, ...] = ()
 
     @property
     def upload_dir(self) -> Path:
@@ -94,6 +102,9 @@ def build_settings() -> Settings:
         paddle_token=os.getenv("PADDLEOCR_ACCESS_TOKEN", "").strip(),
         mineru_base_url=os.getenv("MINERU_BASE_URL", "https://mineru.net").rstrip("/"),
         paddle_base_url=os.getenv("PADDLEOCR_BASE_URL", "https://paddleocr.aistudio-app.com").rstrip("/"),
+        allow_private_provider_hosts=_env_bool("ALLOW_PRIVATE_PROVIDER_HOSTS", False),
+        audit_log_retention_days=max(7, _env_int("AUDIT_LOG_RETENTION_DAYS", 180)),
+        trusted_proxy_ips=_env_csv("TRUSTED_PROXY_IPS"),
     )
 
 

@@ -10,8 +10,9 @@ import httpx
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..config import get_settings
 from ..models import ProviderConfig, RecognitionJob, utcnow
-from ..security import decrypt_secret, iso_dt, local_day_start_utc
+from ..security import decrypt_secret, iso_dt, local_day_start_utc, validate_outbound_url
 
 QUOTA_CACHE_TTL_SECONDS = 60
 _MINERU_QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -91,18 +92,27 @@ async def _mineru_quota(config: ProviderConfig | None, *, refresh: bool) -> dict
         token = decrypt_secret(config.api_key_encrypted)
     except RuntimeError:
         return {**base, "status": "error", "message": "无法解密 MinerU Token，请重新保存供应商密钥", "official": None}
+    try:
+        base_url = validate_outbound_url(
+            config.base_url,
+            allow_private=get_settings().allow_private_provider_hosts,
+        ).rstrip("/")
+    except ValueError as exc:
+        return {**base, "status": "error", "message": str(exc)[:180], "official": None}
     key = _cache_key(config)
     now = time.monotonic()
     cached = _MINERU_QUOTA_CACHE.get(key)
     if not refresh and cached and now - cached[0] < QUOTA_CACHE_TTL_SECONDS:
         return {**base, "status": "ok", "message": "已读取 MinerU 官方额度", "official": cached[1], "cached": True}
-    endpoint = f"{config.base_url.rstrip('/')}/api/v4/extract/status"
+    endpoint = f"{base_url}/api/v4/extract/status"
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=True, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=5.0), follow_redirects=False, trust_env=False) as client:
             response = await client.get(endpoint, headers=headers)
         if response.status_code in {401, 403}:
             return {**base, "status": "error", "message": "MinerU Token 无效、已过期或无权查询额度", "official": None}
+        if 300 <= response.status_code < 400:
+            return {**base, "status": "error", "message": f"MinerU 额度接口发生重定向（HTTP {response.status_code}）", "official": None}
         if response.status_code >= 400:
             return {**base, "status": "error", "message": f"MinerU 额度接口暂时异常（HTTP {response.status_code}）", "official": None}
         try:

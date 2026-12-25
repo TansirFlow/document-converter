@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -8,6 +9,20 @@ import httpx
 from .base import PollResult, ProviderError, SubmissionResult
 
 TIMEOUT = httpx.Timeout(connect=20.0, read=120.0, write=300.0, pool=30.0)
+
+
+def _upload_file_sync(
+    endpoint: str,
+    headers: dict[str, str],
+    form: dict[str, str],
+    file_path: str,
+    filename: str,
+    content_type: str | None,
+) -> httpx.Response:
+    with httpx.Client(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as client:
+        with open(file_path, "rb") as handle:
+            files = {"file": (filename, handle, content_type or "application/octet-stream")}
+            return client.post(endpoint, headers=headers, data=form, files=files)
 
 
 def _message(payload: Any, fallback: str) -> str:
@@ -44,6 +59,8 @@ class PaddleAdapter:
             payload = response.json()
         except Exception:
             payload = None
+        if 300 <= response.status_code < 400:
+            raise ProviderError(f"PaddleOCR 接口返回了重定向（HTTP {response.status_code}）", status_code=response.status_code)
         if response.status_code >= 400:
             raise self._error(response.status_code, _message(payload, response.text[:300]))
         if not isinstance(payload, dict):
@@ -75,37 +92,46 @@ class PaddleAdapter:
     ) -> SubmissionResult:
         optional, page_ranges = self._optional_payload(options)
         endpoint = f"{self.base_url}/api/v2/ocr/jobs"
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True, trust_env=False) as client:
-            try:
-                if input_mode == "url":
-                    if not source_url:
-                        raise ProviderError("缺少文件 URL")
-                    body: dict[str, Any] = {"fileUrl": source_url, "model": model, "optionalPayload": optional}
-                    if page_ranges:
-                        body["pageRanges"] = page_ranges
+        if input_mode == "url":
+            if not source_url:
+                raise ProviderError("缺少文件 URL")
+            body: dict[str, Any] = {"fileUrl": source_url, "model": model, "optionalPayload": optional}
+            if page_ranges:
+                body["pageRanges"] = page_ranges
+            async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as client:
+                try:
                     response = await client.post(endpoint, headers=self._headers(), json=body)
-                else:
-                    if not file_path or not filename:
-                        raise ProviderError("缺少上传文件")
-                    form: dict[str, str] = {"model": model, "optionalPayload": json.dumps(optional, ensure_ascii=False)}
-                    if page_ranges:
-                        form["pageRanges"] = page_ranges
-                    with open(file_path, "rb") as handle:
-                        files = {"file": (filename, handle, content_type or "application/octet-stream")}
-                        response = await client.post(endpoint, headers=self._headers(), data=form, files=files)
+                except httpx.HTTPError as exc:
+                    raise ProviderError("无法连接 PaddleOCR 服务，请稍后重试", retryable=True) from exc
+        else:
+            if not file_path or not filename:
+                raise ProviderError("缺少上传文件")
+            form: dict[str, str] = {"model": model, "optionalPayload": json.dumps(optional, ensure_ascii=False)}
+            if page_ranges:
+                form["pageRanges"] = page_ranges
+            try:
+                response = await asyncio.to_thread(
+                    _upload_file_sync,
+                    endpoint,
+                    self._headers(),
+                    form,
+                    file_path,
+                    filename,
+                    content_type,
+                )
             except OSError as exc:
                 raise ProviderError("读取上传文件失败") from exc
             except httpx.HTTPError as exc:
                 raise ProviderError("无法连接 PaddleOCR 服务，请稍后重试", retryable=True) from exc
-            data = (await self._parse(response)).get("data") or {}
-            job_id_value = data.get("jobId") or data.get("job_id")
-            if not job_id_value:
-                raise ProviderError("PaddleOCR 未返回任务 ID")
-            return SubmissionResult(str(job_id_value), {"feature": feature, "model": model})
+        data = (await self._parse(response)).get("data") or {}
+        job_id_value = data.get("jobId") or data.get("job_id")
+        if not job_id_value:
+            raise ProviderError("PaddleOCR 未返回任务 ID")
+        return SubmissionResult(str(job_id_value), {"feature": feature, "model": model})
 
     async def poll(self, *, feature: str, provider_job_id: str, meta: dict[str, Any]) -> PollResult:
         endpoint = f"{self.base_url}/api/v2/ocr/jobs/{provider_job_id}"
-        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=True, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False) as client:
             try:
                 response = await client.get(endpoint, headers=self._headers())
             except httpx.HTTPError as exc:

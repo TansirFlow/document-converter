@@ -7,7 +7,7 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -23,7 +23,7 @@ from ..config import get_settings
 from ..database import get_db
 from ..deps import AuthContext, client_ip, get_auth_context, require_csrf
 from ..models import AuditLog, ProviderConfig, RecognitionJob, utcnow
-from ..security import iso_dt
+from ..security import iso_dt, sanitize_filename, validate_outbound_url
 from ..serializers import job_public
 from ..services.docx_export import generate_docx
 from ..services.job_runner import get_job_runner
@@ -263,12 +263,14 @@ async def create_job(
     file_size = 0
     page_count: int | None = None
     source_url_value: str | None = None
+    created_job_dir: Path | None = None
 
     if input_mode == "url":
-        source_url_value = (source_url or "").strip()
+        try:
+            source_url_value = validate_outbound_url(source_url or "", allow_private=False)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         parsed = urlparse(source_url_value)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc or len(source_url_value) > 4096:
-            raise HTTPException(status_code=400, detail="请输入有效的 http / https 文件地址")
         url_ext = _extension(parsed.path)
         if model == "MinerU-HTML" and url_ext not in {"html", "htm"}:
             raise HTTPException(status_code=400, detail="HTML 解析模型仅支持 .html / .htm 地址")
@@ -277,14 +279,22 @@ async def create_job(
     else:
         if not file or not file.filename:
             raise HTTPException(status_code=400, detail="请选择要上传的文件")
-        original_filename = Path(file.filename).name[:255]
-        ext = _extension(original_filename)
+        sanitized_upload = sanitize_filename(file.filename, fallback="")
+        ext = _extension(sanitized_upload)
+        if not ext:
+            raw_leaf = re.sub(r"[\x00-\x1f\x7f]+", "", file.filename.replace("\\", "/").rsplit("/", 1)[-1]).strip()
+            raw_ext = _extension(raw_leaf)
+            if raw_ext:
+                ext = raw_ext
+                sanitized_upload = ""
         if not ext or ext not in model_def["extensions"]:
             raise HTTPException(status_code=400, detail=f"该模型支持的文件格式：{', '.join(model_def['extensions'])}")
+        original_filename = sanitize_filename(sanitized_upload, fallback=f"upload.{ext}")
         content_type = file.content_type
         upload_root = get_settings().upload_dir
         job_dir = _job_dir(upload_root, job_id)
         job_dir.mkdir(parents=True, exist_ok=True)
+        created_job_dir = job_dir
         target = job_dir / f"source.{ext}"
         configured_limit = int(get_system_setting(db, "max_upload_mb", str(get_settings().max_upload_mb)))
         max_mb = min(int(feature_def["max_file_mb"]), configured_limit, get_settings().max_upload_mb)
@@ -329,9 +339,15 @@ async def create_job(
         progress=0,
         progress_message="已进入队列，等待提交",
     )
-    db.add(job)
-    _audit(db, ctx.user.id, "job.create", request, job_id, {"provider": provider, "feature": feature, "model": model, "inputMode": input_mode})
-    db.commit()
+    try:
+        db.add(job)
+        _audit(db, ctx.user.id, "job.create", request, job_id, {"provider": provider, "feature": feature, "model": model, "inputMode": input_mode})
+        db.commit()
+    except Exception:
+        db.rollback()
+        if created_job_dir is not None and created_job_dir.exists():
+            shutil.rmtree(created_job_dir, ignore_errors=True)
+        raise
     try:
         get_job_runner().notify()
     except RuntimeError:
@@ -354,8 +370,8 @@ def get_job_result(job_id: str, ctx: AuthContext = Depends(get_auth_context), db
 def get_job_asset(job_id: str, asset_path: str, ctx: AuthContext = Depends(get_auth_context), db: Session = Depends(get_db)):
     job = _extract_job_or_404(job_id, ctx, db)
     assets_root = (_job_dir(get_settings().result_dir, job.id) / "assets").resolve()
-    decoded = unquote(asset_path).replace("\\", "/").lstrip("/")
-    target = (assets_root / decoded).resolve()
+    normalized = asset_path.replace("\\", "/").lstrip("/")
+    target = (assets_root / normalized).resolve()
     if not target.is_relative_to(assets_root) or not target.is_file():
         raise HTTPException(status_code=404, detail="资源不存在")
     headers = {
@@ -413,7 +429,7 @@ def download_job_result(
         build_bundle_zip(result_dir)
     if not target.exists():
         raise HTTPException(status_code=404, detail="该任务没有此格式的下载文件")
-    base = Path(job.original_filename or f"document-{job.id[:8]}").stem
+    base = sanitize_filename(Path(job.original_filename or "").stem, fallback=f"document-{job.id[:8]}")
     suffix = {"md": ".md", "json": ".json", "txt": ".txt", "zip": ".zip", "docx": ".docx", "provider-zip": "-mineru.zip"}[format]
     return FileResponse(target, media_type=media_type, filename=f"{base}{suffix}")
 
@@ -452,6 +468,7 @@ async def retry_job(job_id: str, request: Request, ctx: AuthContext = Depends(re
     settings = get_settings()
     new_job_id = uuid.uuid4().hex
     stored_rel: str | None = None
+    dest_dir: Path | None = None
     if source_job.input_mode == "upload":
         if not source_job.stored_input_path:
             raise HTTPException(status_code=400, detail="原任务的上传文件已不存在，请重新上传")
@@ -487,9 +504,15 @@ async def retry_job(job_id: str, request: Request, ctx: AuthContext = Depends(re
         progress=0,
         progress_message="已重新加入队列，等待提交",
     )
-    db.add(new_job)
-    _audit(db, ctx.user.id, "job.retry", request, new_job_id, {"sourceJobId": source_job.id, "provider": new_job.provider, "model": new_job.model})
-    db.commit()
+    try:
+        db.add(new_job)
+        _audit(db, ctx.user.id, "job.retry", request, new_job_id, {"sourceJobId": source_job.id, "provider": new_job.provider, "model": new_job.model})
+        db.commit()
+    except Exception:
+        db.rollback()
+        if dest_dir is not None and dest_dir.exists():
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        raise
     try:
         get_job_runner().notify()
     except RuntimeError:
@@ -519,7 +542,7 @@ async def export_job_word(job_id: str, request: Request, ctx: AuthContext = Depe
                 markdown = "\n\n".join(str(p.get("markdown") or "") for p in normalized.get("pages") or []).strip()
         if not markdown:
             raise HTTPException(status_code=400, detail="当前识别结果没有可导出的文本内容")
-        title = Path(job.original_filename or f"document-{job.id[:8]}").stem
+        title = sanitize_filename(Path(job.original_filename or "").stem, fallback=f"document-{job.id[:8]}")
         await run_in_threadpool(
             generate_docx,
             markdown,
@@ -563,13 +586,20 @@ def delete_job(job_id: str, request: Request, ctx: AuthContext = Depends(require
     job = _extract_job_or_404(job_id, ctx, db)
     if job.status in {"queued", "submitting", "processing"}:
         raise HTTPException(status_code=409, detail="任务仍在处理中，请先取消后再删除")
-    for root in (get_settings().upload_dir, get_settings().result_dir):
-        target = _job_dir(root, job.id)
-        if target.exists():
-            shutil.rmtree(target)
+    try:
+        runner = get_job_runner()
+    except RuntimeError:
+        runner = None
+    if runner is not None and getattr(runner, "is_in_flight", lambda _id: False)(job.id):
+        raise HTTPException(status_code=409, detail="任务后台流程尚未完全退出，请稍后再删除")
+    upload_target = _job_dir(get_settings().upload_dir, job.id)
+    result_target = _job_dir(get_settings().result_dir, job.id)
     _audit(db, ctx.user.id, "job.delete", request, job.id, {"provider": job.provider, "model": job.model})
     db.delete(job)
     db.commit()
+    for target in (upload_target, result_target):
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
     return {"ok": True}
 
 

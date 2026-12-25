@@ -63,10 +63,15 @@ def create_app() -> FastAPI:
         path = request.url.path
         if path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
-        elif response.status_code == 200 and path.startswith("/assets/"):
-            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
-        elif response.status_code == 200 and (path.startswith("/brands/") or path == "/favicon.svg"):
-            response.headers.setdefault("Cache-Control", "public, max-age=86400")
+        else:
+            response.headers.setdefault(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+            )
+            if response.status_code == 200 and path.startswith("/assets/"):
+                response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+            elif response.status_code == 200 and (path.startswith("/brands/") or path == "/favicon.svg"):
+                response.headers.setdefault("Cache-Control", "public, max-age=86400")
         return response
 
     @app.exception_handler(HTTPException)

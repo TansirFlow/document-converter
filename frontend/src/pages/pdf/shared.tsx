@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { notifyUnauthorized } from '../../api';
 import type { PdfInspectResult } from '../../types';
 
 export interface DesignerConfig {
@@ -24,7 +25,9 @@ function abortError() {
 
 function releasePreviewSlot() {
   activePreviewLoads = Math.max(0, activePreviewLoads - 1);
-  previewQueue.shift()?.grant();
+  while (activePreviewLoads < PREVIEW_CONCURRENCY && previewQueue.length > 0) {
+    previewQueue.shift()?.grant();
+  }
 }
 
 function acquirePreviewSlot(signal: AbortSignal): Promise<() => void> {
@@ -87,21 +90,25 @@ function isRetryableStatus(status: number) {
   return ![400, 401, 403, 404, 413].includes(status);
 }
 
-async function fetchPreviewBlob(url: string, signal: AbortSignal): Promise<string> {
+async function fetchPreviewBlob(url: string, signal: AbortSignal, forceReload = false): Promise<string> {
   const release = await acquirePreviewSlot(signal);
   try {
     let lastError: unknown = new Error('preview request failed');
     for (let attempt = 0; attempt <= PREVIEW_RETRIES; attempt += 1) {
       if (signal.aborted) throw abortError();
-      const requestUrl = attempt === 0
+      const bypassCache = forceReload || attempt > 0;
+      const requestUrl = !bypassCache
         ? url
         : `${url}${url.includes('?') ? '&' : '?'}retry=${attempt}-${Date.now()}`;
       try {
         const response = await fetch(requestUrl, {
           signal,
           credentials: 'same-origin',
-          cache: attempt === 0 ? 'force-cache' : 'no-store',
+          cache: bypassCache ? 'no-store' : 'force-cache',
         });
+        if (response.status === 401) {
+          notifyUnauthorized();
+        }
         if (!response.ok) {
           lastError = new Error(String(response.status));
           if (!isRetryableStatus(response.status) || attempt === PREVIEW_RETRIES) throw lastError;
@@ -148,7 +155,7 @@ export function PdfPageImage({ info, pageIndex, size = 'thumb', alt, className =
       if (started) return;
       started = true;
       setStatus('loading');
-      fetchPreviewBlob(pdfPageUrl(info, pageIndex, size), controller.signal)
+      fetchPreviewBlob(pdfPageUrl(info, pageIndex, size), controller.signal, attempt > 0)
         .then((url) => {
           if (controller.signal.aborted) {
             URL.revokeObjectURL(url);
@@ -159,7 +166,13 @@ export function PdfPageImage({ info, pageIndex, size = 'thumb', alt, className =
         })
         .catch((error: unknown) => {
           if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return;
-          setErrorLabel(error instanceof Error && /^(401|403)$/.test(error.message) ? '\u8bf7\u91cd\u65b0\u767b\u5f55' : '\u9884\u89c8\u5931\u8d25');
+          if (error instanceof Error && error.message === '401') {
+            setErrorLabel('请重新登录');
+          } else if (error instanceof Error && error.message === '403') {
+            setErrorLabel('无权访问预览');
+          } else {
+            setErrorLabel('预览失败');
+          }
           setStatus('error');
         });
     };

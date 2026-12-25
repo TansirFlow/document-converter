@@ -15,6 +15,30 @@ let unauthorizedHandler: (() => void) | null = null;
 
 export function setCsrfToken(token: string) { csrfToken = token || ''; }
 export function setUnauthorizedHandler(handler: (() => void) | null) { unauthorizedHandler = handler; }
+export function notifyUnauthorized() { unauthorizedHandler?.(); }
+
+function extractErrorMessage(data: any, status: number): string {
+  const fallback = status === 413 ? '文件过大' : '请求失败，请稍后重试';
+  const rawDetail = data?.message ?? data?.detail;
+  if (typeof rawDetail === 'string' && rawDetail.trim()) return rawDetail;
+  if (Array.isArray(rawDetail)) {
+    const parts = rawDetail
+      .map((item) => {
+        if (typeof item === 'string') return item.trim();
+        if (item && typeof item === 'object') {
+          if (typeof item.msg === 'string') return item.msg.trim();
+          if (typeof item.message === 'string') return item.message.trim();
+        }
+        return '';
+      })
+      .filter(Boolean);
+    if (parts.length) return parts.join('；');
+  } else if (rawDetail && typeof rawDetail === 'object') {
+    if (typeof rawDetail.message === 'string' && rawDetail.message.trim()) return rawDetail.message;
+    if (typeof rawDetail.msg === 'string' && rawDetail.msg.trim()) return rawDetail.msg;
+  }
+  return fallback;
+}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
@@ -29,23 +53,24 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
     response = await fetch(path, { ...options, method, headers, body: body as BodyInit | null | undefined, credentials: 'include' });
-  } catch {
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') throw err;
+    if (options.signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     throw new ApiError('无法连接服务器，请检查网络后重试', 0);
   }
   let data: any = null;
   const text = await response.text();
   try { data = text ? JSON.parse(text) : null; } catch { data = null; }
-  if (response.status === 401) unauthorizedHandler?.();
+  if (response.status === 401 && path !== '/api/auth/login') unauthorizedHandler?.();
   if (!response.ok) {
-    const message = data?.message || data?.detail || (response.status === 413 ? '文件过大' : '请求失败，请稍后重试');
-    throw new ApiError(String(message), response.status);
+    throw new ApiError(extractErrorMessage(data, response.status), response.status);
   }
   return data as T;
 }
 
 export const api = {
   get: <T>(path: string) => request<T>(path),
-  post: <T>(path: string, body?: any) => request<T>(path, { method: 'POST', body }),
+  post: <T>(path: string, body?: any, signal?: AbortSignal) => request<T>(path, { method: 'POST', body, signal }),
   patch: <T>(path: string, body?: any) => request<T>(path, { method: 'PATCH', body }),
   put: <T>(path: string, body?: any) => request<T>(path, { method: 'PUT', body }),
   delete: <T>(path: string, body?: any) => request<T>(path, { method: 'DELETE', body }),
@@ -90,9 +115,9 @@ export const jobsApi = {
 };
 
 export const pdfApi = {
-  inspect: (file: File) => {
+  inspect: (file: File, signal?: AbortSignal) => {
     const form = new FormData(); form.set('file', file);
-    return api.post<PdfInspectResult>('/api/pdf/inspect', form);
+    return api.post<PdfInspectResult>('/api/pdf/inspect', form, signal);
   },
   createJob: (operation: string, options: Record<string, unknown>, files: File[]) => {
     const form = new FormData();

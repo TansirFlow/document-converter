@@ -17,28 +17,18 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          const normalized = id.replace(/\\/g, '/');
-          if (normalized.includes('/node_modules/')) {
-            if (
-              normalized.includes('/react-markdown/')
-              || normalized.includes('/remark-')
-              || normalized.includes('/rehype-')
-              || normalized.includes('/katex/')
-              || normalized.includes('/micromark')
-              || normalized.includes('/mdast-')
-              || normalized.includes('/hast-')
-              || normalized.includes('/unist-')
-            ) {
-              return 'vendor-markdown';
-            }
-            if (normalized.includes('/lucide-react/')) {
-              return 'vendor-icons';
-            }
-            if (normalized.includes('/react-dom/') || normalized.includes('/react-router') || normalized.includes('/react/')) {
-              return 'vendor-react';
-            }
+          const n = id.replace(/\\/g, '/');
+          if (!n.includes('/node_modules/')) return undefined;
+          if (
+            n.includes('/react/') || n.includes('/react-dom/') || n.includes('/scheduler/')
+            || n.includes('/react-router') || n.includes('/@remix-run/router/')
+            || n.includes('/loose-envify/') || n.includes('/js-tokens/')
+          ) {
+            return 'vendor-react';
           }
-          return undefined;
+          if (n.includes('/lucide-react/')) return 'vendor-icons';
+          if (n.includes('/katex/')) return 'vendor-katex';
+          return 'vendor-markdown';
         },
       },
     },

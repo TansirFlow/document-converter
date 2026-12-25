@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import { ArrowRight, Check, FileText, LockKeyhole, ScanText, Sparkles } from 'lucide-react';
-import { useAuth } from '../auth';
+import { ArrowRight, Check, Eye, EyeOff, FileText, LockKeyhole, ScanText, Sparkles } from 'lucide-react';
+import { sanitizeRedirect, useAuth } from '../auth';
 import { Logo, ProviderMark } from '../components/ui';
 
 export default function LoginPage() {
@@ -12,10 +12,11 @@ export default function LoginPage() {
   const [email, setEmail] = useState('');
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const from = (location.state as { from?: string } | null)?.from || '/app';
+  const from = sanitizeRedirect((location.state as { from?: unknown } | null)?.from);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     setError('');
@@ -61,8 +62,8 @@ export default function LoginPage() {
             <p>{mode === 'login' ? '登录后即可提交文档并使用全部识别能力。' : '注册后拥有独立的任务记录与结果空间。'}</p>
           </div>
           <div className="auth-tabs" role="tablist">
-            <button type="button" className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>登录</button>
-            {site?.allowRegistration !== false && <button type="button" className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError(''); }}>注册</button>}
+            <button type="button" role="tab" aria-selected={mode === 'login'} className={mode === 'login' ? 'active' : ''} onClick={() => { setMode('login'); setError(''); }}>登录</button>
+            {site?.allowRegistration !== false && <button type="button" role="tab" aria-selected={mode === 'register'} className={mode === 'register' ? 'active' : ''} onClick={() => { setMode('register'); setError(''); }}>注册</button>}
           </div>
           {mode === 'register' && site?.allowRegistration === false ? (
             <div className="notice notice--warning">站点暂未开放公开注册，请联系管理员创建账户。</div>
@@ -72,7 +73,27 @@ export default function LoginPage() {
                 <label className="field"><span>显示名称</span><input value={name} onChange={(e) => setName(e.target.value)} required maxLength={80} placeholder="例如：张明" autoComplete="name" /></label>
               )}
               <label className="field"><span>邮箱</span><input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required placeholder="name@example.com" autoComplete="email" /></label>
-              <label className="field"><span>密码</span><input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required minLength={8} placeholder={mode === 'register' ? '至少 8 位，包含字母和数字' : '输入登录密码'} autoComplete={mode === 'login' ? 'current-password' : 'new-password'} /></label>
+              <label className="field">
+                <span>密码</span>
+                <div className="password-toggle-field">
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                    minLength={mode === 'register' ? 8 : undefined}
+                    placeholder={mode === 'register' ? '至少 8 位，包含字母和数字' : '输入登录密码'}
+                    autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  >
+                    {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
+              </label>
               {error && <div className="form-error">{error}</div>}
               <button className="button button--primary button--wide button--lg" disabled={busy}>
                 {busy ? <span className="button-spinner" /> : mode === 'login' ? '登录并进入工作台' : '注册并开始使用'}

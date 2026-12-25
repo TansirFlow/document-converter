@@ -20,7 +20,9 @@ export default function AdminUsersPage() {
   const [success, setSuccess] = useState('');
   const [showCreate, setShowCreate] = useState(false);
   const [resetTarget, setResetTarget] = useState<UserRow | null>(null);
+  const [busyUserId, setBusyUserId] = useState<number | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const reqIdRef = useRef(0);
 
   const showSuccess = useCallback((msg: string) => {
     setError('');
@@ -32,18 +34,30 @@ export default function AdminUsersPage() {
   useEffect(() => () => { if (toastTimer.current) window.clearTimeout(toastTimer.current); }, []);
 
   const load = useCallback(() => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     adminApi.users({ page, page_size: 15, query, status })
-      .then((res) => { setItems(res.items); setTotal(res.total); setError(''); })
-      .catch((err) => setError(err instanceof Error ? err.message : '读取用户失败'))
-      .finally(() => setLoading(false));
+      .then((res) => {
+        if (reqId !== reqIdRef.current) return;
+        setItems(res.items);
+        setTotal(res.total);
+        setError('');
+      })
+      .catch((err) => {
+        if (reqId !== reqIdRef.current) return;
+        setError(err instanceof Error ? err.message : '读取用户失败');
+      })
+      .finally(() => {
+        if (reqId === reqIdRef.current) setLoading(false);
+      });
   }, [page, query, status]);
 
   useEffect(() => { load(); }, [load]);
 
   const toggle = async (user: UserRow) => {
-    if (currentUser?.id === user.id) return;
+    if (currentUser?.id === user.id || busyUserId !== null) return;
     if (!window.confirm(`${user.isActive ? '停用' : '启用'}账户 ${user.email}？${user.isActive ? '停用后该用户的全部会话会立即失效。' : ''}`)) return;
+    setBusyUserId(user.id);
     setError('');
     try {
       await adminApi.updateUser(user.id, { isActive: !user.isActive });
@@ -51,14 +65,17 @@ export default function AdminUsersPage() {
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '操作失败');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
   const toggleRole = async (user: UserRow) => {
-    if (currentUser?.id === user.id) return;
+    if (currentUser?.id === user.id || busyUserId !== null) return;
     const nextRole: 'user' | 'admin' = user.isAdmin ? 'user' : 'admin';
     const nextLabel = nextRole === 'admin' ? '管理员' : '普通用户';
     if (!window.confirm(`确定将「${user.name}」（${user.email}）的角色调整为${nextLabel}吗？`)) return;
+    setBusyUserId(user.id);
     setError('');
     try {
       await adminApi.updateUser(user.id, { role: nextRole });
@@ -66,6 +83,8 @@ export default function AdminUsersPage() {
       load();
     } catch (err) {
       setError(err instanceof Error ? err.message : '修改角色失败');
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -124,15 +143,15 @@ export default function AdminUsersPage() {
                             <span className="muted-cell">当前账号</span>
                           ) : (
                             <>
-                              <button type="button" className="button button--small button--subtle" onClick={() => void toggleRole(user)}>
+                              <button type="button" className="button button--small button--subtle" disabled={busyUserId === user.id} onClick={() => void toggleRole(user)}>
                                 {user.isAdmin ? <ShieldOff size={14} /> : <Shield size={14} />}
                                 {user.isAdmin ? '设为普通用户' : '设为管理员'}
                               </button>
-                              <button type="button" className="button button--small button--subtle" onClick={() => { setResetTarget(user); setError(''); }}>
+                              <button type="button" className="button button--small button--subtle" disabled={busyUserId === user.id} onClick={() => { setResetTarget(user); setError(''); }}>
                                 <KeyRound size={14} />
                                 重置密码
                               </button>
-                              <button type="button" className={`button button--small ${user.isActive ? 'button--ghost-danger' : 'button--subtle'}`} onClick={() => void toggle(user)}>
+                              <button type="button" className={`button button--small ${user.isActive ? 'button--ghost-danger' : 'button--subtle'}`} disabled={busyUserId === user.id} onClick={() => void toggle(user)}>
                                 {user.isActive ? <UserX size={14} /> : <UserCheck size={14} />}
                                 {user.isActive ? '停用' : '启用'}
                               </button>

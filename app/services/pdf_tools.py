@@ -9,6 +9,7 @@ from pypdf import PageObject, PdfReader, PdfWriter
 
 MM_TO_POINTS = 72.0 / 25.4
 MAX_OUTPUT_FILES = 2000
+MAX_SELECTED_PAGES = 5000
 UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
@@ -82,16 +83,26 @@ def inspect_pdf(path: str | Path) -> dict[str, Any]:
     return {"pageCount": count, "pages": pages}
 
 
-def parse_page_selection(expression: str | None, total: int, *, default_all: bool = False) -> list[int]:
+def parse_page_selection(
+    expression: str | None,
+    total: int,
+    *,
+    default_all: bool = False,
+    max_selected: int = MAX_SELECTED_PAGES,
+) -> list[int]:
     """Return zero-based page indices in the order written by the user."""
     if total <= 0:
         raise PdfToolError("PDF 文件中没有可用页面")
     text = (expression or "").strip().lower()
     if not text:
         if default_all:
+            if total > max_selected:
+                raise PdfToolError(f"单次选择的页数不能超过 {max_selected} 页")
             return list(range(total))
         raise PdfToolError("请填写要操作的页码，例如 1-3,5,8-10")
     if text in {"all", "全部", "*"}:
+        if total > max_selected:
+            raise PdfToolError(f"单次选择的页数不能超过 {max_selected} 页")
         return list(range(total))
     result: list[int] = []
     tokens = [part.strip() for part in re.split(r"[,，\s]+", text) if part.strip()]
@@ -99,26 +110,32 @@ def parse_page_selection(expression: str | None, total: int, *, default_all: boo
         raise PdfToolError("页码格式无效")
     for token in tokens:
         if token in {"odd", "奇数", "单页"}:
+            if len(result) + ((total + 1) // 2) > max_selected:
+                raise PdfToolError(f"单次选择的页数不能超过 {max_selected} 页")
             result.extend(range(0, total, 2))
-            continue
-        if token in {"even", "偶数", "双页"}:
+        elif token in {"even", "偶数", "双页"}:
+            if len(result) + (total // 2) > max_selected:
+                raise PdfToolError(f"单次选择的页数不能超过 {max_selected} 页")
             result.extend(range(1, total, 2))
-            continue
-        match = re.fullmatch(r"(\d+)\s*[-~—]\s*(\d+)", token)
-        if match:
-            start, end = int(match.group(1)), int(match.group(2))
-            if start < 1 or end < 1 or start > total or end > total:
-                raise PdfToolError(f"页码超出范围，当前文档共 {total} 页")
-            step = 1 if start <= end else -1
-            result.extend(i - 1 for i in range(start, end + step, step))
-            continue
-        if token.isdigit():
-            page = int(token)
-            if page < 1 or page > total:
-                raise PdfToolError(f"页码 {page} 超出范围，当前文档共 {total} 页")
-            result.append(page - 1)
-            continue
-        raise PdfToolError(f"无法识别页码片段：{token}")
+        else:
+            match = re.fullmatch(r"(\d+)\s*[-~—]\s*(\d+)", token)
+            if match:
+                start, end = int(match.group(1)), int(match.group(2))
+                if start < 1 or end < 1 or start > total or end > total:
+                    raise PdfToolError(f"页码超出范围，当前文档共 {total} 页")
+                if len(result) + abs(end - start) + 1 > max_selected:
+                    raise PdfToolError(f"单次选择的页数不能超过 {max_selected} 页")
+                step = 1 if start <= end else -1
+                result.extend(i - 1 for i in range(start, end + step, step))
+            elif token.isdigit():
+                page = int(token)
+                if page < 1 or page > total:
+                    raise PdfToolError(f"页码 {page} 超出范围，当前文档共 {total} 页")
+                result.append(page - 1)
+            else:
+                raise PdfToolError(f"无法识别页码片段：{token}")
+        if len(result) > max_selected:
+            raise PdfToolError(f"单次选择的页数不能超过 {max_selected} 页")
     return result
 
 
@@ -182,9 +199,12 @@ def split_pdf(path: str | Path, output_dir: Path, options: dict[str, Any]) -> di
             raise PdfToolError("文档页数过多，无法逐页拆分")
         groups = [(f"page-{index + 1:03d}.pdf", [index]) for index in range(total)]
     elif mode == "every_n":
+        raw_size = options.get("pagesPerFile")
+        if isinstance(raw_size, bool):
+            raise PdfToolError("每份页数必须是正整数")
         try:
-            size = int(options.get("pagesPerFile") or 5)
-        except (TypeError, ValueError) as exc:
+            size = int(5 if raw_size is None or raw_size == "" else raw_size)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise PdfToolError("每份页数必须是正整数") from exc
         if size < 1:
             raise PdfToolError("每份页数必须是正整数")
@@ -200,10 +220,14 @@ def split_pdf(path: str | Path, output_dir: Path, options: dict[str, Any]) -> di
         if len(lines) > MAX_OUTPUT_FILES:
             raise PdfToolError("拆分后的文件数量过多")
         seen: set[tuple[int, ...]] = set()
+        total_output_pages = 0
         for index, line in enumerate(lines, start=1):
             selection = tuple(parse_page_selection(line, total))
             if not selection or selection in seen:
                 raise PdfToolError(f"第 {index} 段页码为空或与前面的分段重复")
+            total_output_pages += len(selection)
+            if total_output_pages > MAX_SELECTED_PAGES:
+                raise PdfToolError("拆分输出的总页数过多")
             seen.add(selection)
             first, last = selection[0] + 1, selection[-1] + 1
             label = f"pages-{first}-{last}" if len(selection) > 1 else f"page-{first}"
@@ -238,9 +262,12 @@ def delete_pages(path: str | Path, output_dir: Path, options: dict[str, Any]) ->
 def rotate_pdf(path: str | Path, output_dir: Path, options: dict[str, Any]) -> dict[str, Any]:
     reader = _reader(path)
     total = _page_count(reader)
+    raw_angle = options.get("angle")
+    if isinstance(raw_angle, bool):
+        raise PdfToolError("旋转角度无效")
     try:
-        angle = int(options.get("angle") or 0) % 360
-    except (TypeError, ValueError) as exc:
+        angle = int(0 if raw_angle is None or raw_angle == "" else raw_angle) % 360
+    except (TypeError, ValueError, OverflowError) as exc:
         raise PdfToolError("旋转角度无效") from exc
     if angle not in (90, 180, 270):
         raise PdfToolError("旋转角度仅支持 90、180 或 270 度")
@@ -262,12 +289,18 @@ def crop_pdf(path: str | Path, output_dir: Path, options: dict[str, Any]) -> dic
     total = _page_count(reader)
     values: dict[str, float] = {}
     for key in ("top", "right", "bottom", "left"):
+        raw = options.get(key)
+        if isinstance(raw, bool):
+            raise PdfToolError("裁切边距必须是数字")
         try:
-            values[key] = float(options.get(key) or 0)
+            val = float(0 if raw is None or raw == "" else raw)
         except (TypeError, ValueError) as exc:
             raise PdfToolError("裁切边距必须是数字") from exc
-        if values[key] < 0 or values[key] > 200:
+        if not math.isfinite(val):
+            raise PdfToolError("裁切边距必须是有效数字")
+        if val < 0 or val > 200:
             raise PdfToolError("单边裁切边距需在 0–200 mm 之间")
+        values[key] = val
     if all(v == 0 for v in values.values()):
         raise PdfToolError("请至少填写一个大于 0 的裁切边距")
     targets = set(parse_page_selection(str(options.get("pages") or ""), total, default_all=True))
@@ -275,10 +308,21 @@ def crop_pdf(path: str | Path, output_dir: Path, options: dict[str, Any]) -> dic
     for index, page in enumerate(reader.pages):
         if index in targets:
             box = page.cropbox
-            new_left = float(box.left) + values["left"] * MM_TO_POINTS
-            new_bottom = float(box.bottom) + values["bottom"] * MM_TO_POINTS
-            new_right = float(box.right) - values["right"] * MM_TO_POINTS
-            new_top = float(box.top) - values["top"] * MM_TO_POINTS
+            x1, y1 = min(float(box.left), float(box.right)), min(float(box.bottom), float(box.top))
+            x2, y2 = max(float(box.left), float(box.right)), max(float(box.bottom), float(box.top))
+            t = values["top"] * MM_TO_POINTS
+            r = values["right"] * MM_TO_POINTS
+            b = values["bottom"] * MM_TO_POINTS
+            l = values["left"] * MM_TO_POINTS
+            rot = int(page.rotation or 0) % 360
+            if rot == 90:
+                new_left, new_bottom, new_right, new_top = x1 + t, y1 + l, x2 - b, y2 - r
+            elif rot == 180:
+                new_left, new_bottom, new_right, new_top = x1 + r, y1 + t, x2 - l, y2 - b
+            elif rot == 270:
+                new_left, new_bottom, new_right, new_top = x1 + b, y1 + r, x2 - t, y2 - l
+            else:
+                new_left, new_bottom, new_right, new_top = x1 + l, y1 + b, x2 - r, y2 - t
             if new_right - new_left < 20 or new_top - new_bottom < 20:
                 raise PdfToolError(f"第 {index + 1} 页裁切边距过大，裁切后页面尺寸过小")
             page.cropbox = RectangleObject((new_left, new_bottom, new_right, new_top))
@@ -301,27 +345,41 @@ def organize_pdf(path: str | Path, output_dir: Path, options: dict[str, Any]) ->
     for raw in raw_items:
         if not isinstance(raw, dict):
             raise PdfToolError("页面整理参数无效")
+        raw_rotation = raw.get("rotation")
+        if isinstance(raw_rotation, bool):
+            raise PdfToolError("页面旋转角度无效")
         try:
-            rotation = int(raw.get("rotation") or 0) % 360
-        except (TypeError, ValueError) as exc:
+            rotation = int(0 if raw_rotation is None or raw_rotation == "" else raw_rotation) % 360
+        except (TypeError, ValueError, OverflowError) as exc:
             raise PdfToolError("页面旋转角度无效") from exc
         if rotation not in (0, 90, 180, 270):
             raise PdfToolError("页面旋转角度仅支持 90 的倍数")
         if raw.get("blank"):
+            raw_width = raw.get("width")
+            raw_height = raw.get("height")
+            if isinstance(raw_width, bool) or isinstance(raw_height, bool):
+                raise PdfToolError("空白页尺寸无效")
             try:
-                width = max(36.0, min(5000.0, float(raw.get("width") or 595.28)))
-                height = max(36.0, min(5000.0, float(raw.get("height") or 841.89)))
+                width_val = float(595.28 if raw_width in (None, "", 0) else raw_width)
+                height_val = float(841.89 if raw_height in (None, "", 0) else raw_height)
             except (TypeError, ValueError) as exc:
                 raise PdfToolError("空白页尺寸无效") from exc
+            if not (math.isfinite(width_val) and math.isfinite(height_val)):
+                raise PdfToolError("空白页尺寸无效")
+            width = max(36.0, min(5000.0, width_val))
+            height = max(36.0, min(5000.0, height_val))
             blank = PageObject.create_blank_page(width=width, height=height)
             if rotation:
                 blank.rotate(rotation)
             writer.add_page(blank)
             output_items.append({"type": "blank", "rotation": rotation})
             continue
+        raw_page = raw.get("page")
+        if isinstance(raw_page, bool):
+            raise PdfToolError("页面编号无效")
         try:
-            page_number = int(raw.get("page"))
-        except (TypeError, ValueError) as exc:
+            page_number = int(raw_page)
+        except (TypeError, ValueError, OverflowError) as exc:
             raise PdfToolError("页面编号无效") from exc
         if page_number < 1 or page_number > total:
             raise PdfToolError(f"原始页码 {page_number} 超出范围，共 {total} 页")

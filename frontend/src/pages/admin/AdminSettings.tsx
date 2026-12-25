@@ -110,10 +110,16 @@ export default function AdminSettingsPage() {
     );
   }
 
+  const effectiveMaxUploadMb = Math.min(500, serverMaxUploadMb);
+
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    setBusy(true);
     setMessage(null);
+    if (!Number.isInteger(maxUploadMb) || maxUploadMb < 10 || maxUploadMb > effectiveMaxUploadMb) {
+      setMessage({ ok: false, text: `全局单文件上传上限必须为 10 到 ${effectiveMaxUploadMb} 之间的整数（MB）` });
+      return;
+    }
+    setBusy(true);
     try {
       const res = await adminApi.updateSettings({ siteName, siteTagline: tagline, allowRegistration, maxUploadMb });
       setSiteName(res.settings.siteName);
@@ -146,11 +152,12 @@ export default function AdminSettingsPage() {
               <input
                 type="number"
                 min={10}
-                max={serverMaxUploadMb}
+                max={effectiveMaxUploadMb}
+                step={1}
                 value={maxUploadMb}
                 onChange={(e) => setMaxUploadMb(Number(e.target.value))}
               />
-              <small>实际限制还会受具体模型限制约束，服务器环境上限为 {serverMaxUploadMb} MB。</small>
+              <small>可配置范围 10–{effectiveMaxUploadMb} MB；实际限制还会受具体模型与服务器环境上限（{serverMaxUploadMb} MB）约束。</small>
             </label>
             <label className="switch-field"><div><strong>允许新用户注册</strong><p>关闭后只有现有用户可以登录；首个管理员仍可通过环境变量初始化。</p></div><input type="checkbox" checked={allowRegistration} onChange={(e) => setAllowRegistration(e.target.checked)} /><span className="switch" /></label>
             {message && (

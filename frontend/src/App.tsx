@@ -3,7 +3,8 @@ import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes, useLocation, u
 import {
   Activity, Bot, ChevronRight, FileClock, FilePlus2, FolderKanban, LayoutDashboard, LogOut, Menu, RefreshCw, Scissors, Settings2, Shield, TriangleAlert, UserRound, UsersRound, X,
 } from 'lucide-react';
-import { AuthProvider, useAuth } from './auth';
+import { AuthProvider, sanitizeRedirect, useAuth } from './auth';
+export { sanitizeRedirect };
 import { Logo, PageLoading } from './components/ui';
 import LoginPage from './pages/Login';
 import DashboardPage from './pages/Dashboard';
@@ -72,7 +73,7 @@ function RequireAuth() {
   const { user, loading } = useAuth();
   const location = useLocation();
   if (loading) return <div className="boot-screen"><Logo /><PageLoading label="正在进入页流工作台" /></div>;
-  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+  if (!user) return <Navigate to="/login" replace state={{ from: location.pathname + location.search + location.hash }} />;
   return <Outlet />;
 }
 
@@ -84,8 +85,12 @@ function RequireAdmin({ children }: { children: ReactNode }) {
 
 function PublicOnly({ children }: { children: ReactNode }) {
   const { user, loading } = useAuth();
+  const location = useLocation();
   if (loading) return <div className="boot-screen"><Logo /><PageLoading label="正在验证登录状态" /></div>;
-  if (user) return <Navigate to="/app" replace />;
+  if (user) {
+    const target = sanitizeRedirect((location.state as { from?: unknown } | null)?.from);
+    return <Navigate to={target} replace />;
+  }
   return <>{children}</>;
 }
 

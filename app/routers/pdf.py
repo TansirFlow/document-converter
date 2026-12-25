@@ -4,7 +4,7 @@ import json
 import logging
 import shutil
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
@@ -17,6 +17,7 @@ from ..config import get_settings
 from ..database import get_db
 from ..deps import AuthContext, client_ip, get_auth_context, require_csrf
 from ..models import AuditLog, RecognitionJob, utcnow
+from ..security import sanitize_filename
 from ..serializers import job_public
 from ..services.pdf_preview import PdfPreviewError, render_pdf_page
 from ..services.pdf_tools import OPERATIONS, PdfToolError, execute_pdf_operation, inspect_pdf
@@ -27,6 +28,7 @@ MAX_PDF_FILES = 20
 MAX_TOTAL_PAGES = 5000
 TOTAL_UPLOAD_FACTOR = 2.5
 PREVIEW_TTL_HOURS = 24
+MAX_PREVIEWS_PER_USER = 12
 PREVIEW_WIDTHS = {"thumb": 360, "large": 1500}
 
 
@@ -54,12 +56,60 @@ def _preview_dir(preview_id: str) -> Path:
 def _cleanup_expired_previews() -> None:
     root = _preview_root()
     cutoff = datetime.now().timestamp() - PREVIEW_TTL_HOURS * 3600
+    now = utcnow()
     try:
         for item in root.iterdir():
-            if item.is_dir() and item.stat().st_mtime < cutoff:
-                shutil.rmtree(item, ignore_errors=True)
+            if not item.is_dir():
+                continue
+            try:
+                if item.stat().st_mtime < cutoff:
+                    shutil.rmtree(item, ignore_errors=True)
+                    continue
+                meta_path = item / "meta.json"
+                if meta_path.is_file():
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    expires_raw = str(meta.get("expiresAt") or "")
+                    if expires_raw and datetime.fromisoformat(expires_raw) <= now:
+                        shutil.rmtree(item, ignore_errors=True)
+            except (OSError, ValueError, json.JSONDecodeError):
+                pass
     except OSError:
         pass
+
+
+def _cleanup_and_cap_user_previews(user_id: int) -> None:
+    _cleanup_expired_previews()
+    root = _preview_root()
+    user_dirs: list[tuple[float, Path]] = []
+    try:
+        for item in root.iterdir():
+            if not item.is_dir():
+                continue
+            meta_path = item / "meta.json"
+            if not meta_path.is_file():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if int(meta.get("userId") or 0) != user_id:
+                    continue
+                mtime = item.stat().st_mtime
+                order_ts = mtime
+                created_raw = str(meta.get("createdAt") or "")
+                if created_raw:
+                    created_dt = datetime.fromisoformat(created_raw)
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                    order_ts = min(mtime, created_dt.timestamp())
+                user_dirs.append((order_ts, item))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+    except OSError:
+        return
+    if len(user_dirs) >= MAX_PREVIEWS_PER_USER:
+        user_dirs.sort(key=lambda pair: (pair[0], pair[1].name))
+        evict_count = len(user_dirs) - MAX_PREVIEWS_PER_USER + 1
+        for _ts, old_dir in user_dirs[:evict_count]:
+            shutil.rmtree(old_dir, ignore_errors=True)
 
 
 async def _save_upload(upload: UploadFile, target: Path, max_bytes: int) -> int:
@@ -96,7 +146,7 @@ async def inspect_uploaded_pdf(
     ctx: AuthContext = Depends(require_csrf),
     db: Session = Depends(get_db),
 ):
-    _cleanup_expired_previews()
+    await run_in_threadpool(_cleanup_and_cap_user_previews, ctx.user.id)
     preview_id = uuid.uuid4().hex
     preview_dir = _preview_dir(preview_id)
     source_path = preview_dir / "source.pdf"
@@ -110,7 +160,7 @@ async def inspect_uploaded_pdf(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if info["pageCount"] > MAX_TOTAL_PAGES:
             raise HTTPException(status_code=400, detail=f"PDF 页数超过 {MAX_TOTAL_PAGES} 页限制")
-        filename = Path(file.filename or "document.pdf").name
+        filename = sanitize_filename(file.filename, fallback="document.pdf")
         expires_at = utcnow() + timedelta(hours=PREVIEW_TTL_HOURS)
         metadata = {
             "userId": ctx.user.id,
@@ -213,7 +263,7 @@ async def create_pdf_job(
     max_total_bytes = int(max_single_bytes * TOTAL_UPLOAD_FACTOR)
     try:
         for index, upload in enumerate(files, start=1):
-            filename = Path(upload.filename or f"document-{index}.pdf").name
+            filename = sanitize_filename(upload.filename, fallback=f"document-{index}.pdf")
             if not filename.lower().endswith(".pdf"):
                 raise HTTPException(status_code=400, detail=f"{filename} 不是 PDF 文件")
             target = upload_dir / f"input-{index:03d}.pdf"

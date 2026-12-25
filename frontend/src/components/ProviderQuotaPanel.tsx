@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, CircleAlert, Clock3, ExternalLink, Gauge, LoaderCircle, RefreshCw } from 'lucide-react';
 import { adminApi } from '../api';
 import type { ProviderQuotaItem, QuotaSnapshot } from '../types';
@@ -17,17 +17,24 @@ export default function ProviderQuotaPanel({ refreshSignal = 0 }: { refreshSigna
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async (force = false) => {
+    const reqId = ++reqIdRef.current;
     if (force) setRefreshing(true); else setLoading(true);
     setError('');
     try {
-      setSnapshot(await adminApi.quotas(force));
+      const next = await adminApi.quotas(force);
+      if (reqId !== reqIdRef.current) return;
+      setSnapshot(next);
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       setError(err instanceof Error ? err.message : '无法读取额度信息');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -45,15 +52,23 @@ export default function ProviderQuotaPanel({ refreshSignal = 0 }: { refreshSigna
           </button>
         </div>
       </div>
-      {loading ? (
+      {loading && !snapshot ? (
         <div className="quota-loading"><LoaderCircle size={20} className="spin" /> 正在向供应商查询最新额度…</div>
-      ) : error ? (
-        <div className="form-error form-error--box quota-error">{error}<button className="button button--subtle button--small" onClick={() => void load(true)}>重试</button></div>
-      ) : snapshot ? (
-        <div className="quota-grid">
-          {snapshot.items.map((item) => <QuotaCard key={item.provider} item={item} />)}
-        </div>
-      ) : null}
+      ) : (
+        <>
+          {error && (
+            <div className="form-error form-error--box quota-error">
+              <span>{snapshot ? `刷新额度失败（当前展示上次结果）：${error}` : error}</span>
+              <button type="button" className="button button--subtle button--small" onClick={() => void load(true)} disabled={refreshing}>重试</button>
+            </div>
+          )}
+          {snapshot && (
+            <div className="quota-grid">
+              {snapshot.items.map((item) => <QuotaCard key={item.provider} item={item} />)}
+            </div>
+          )}
+        </>
+      )}
       <div className="quota-footnote">MinerU 的 1,000 页/日是最高优先级解析额度，并非每日只能处理 1,000 页；超出后仍可继续，但优先级降低，用量通过官方 <code>/api/v4/extract/status</code> 读取。PaddleOCR 使用管理员手动配置的每日额度，估算仅统计本站已完成任务，不包含官网或其他工具消耗。</div>
     </section>
   );

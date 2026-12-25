@@ -82,6 +82,7 @@ export default function AdminJobsPage() {
         <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}>
           <option value="">全部状态</option>
           <option value="queued">排队中</option>
+          <option value="submitting">提交中</option>
           <option value="processing">识别中</option>
           <option value="succeeded">已完成</option>
           <option value="failed">失败</option>

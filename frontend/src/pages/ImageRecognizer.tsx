@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  ArrowRight, CheckCircle2, FileImage, FileText, ImagePlus, Info, ScanText,
+  ArrowRight, CheckCircle2, FileImage, FileText, ImagePlus, Info, RefreshCw, ScanText,
   Sparkles, Trash2, WandSparkles,
 } from 'lucide-react';
 import { catalogApi, jobsApi } from '../api';
@@ -9,7 +9,7 @@ import { PageLoading, ProviderMark, formatBytes } from '../components/ui';
 import type { FeatureDef, ModelDef, ProviderDef } from '../types';
 
 type Goal = 'text' | 'document' | 'word';
-interface SelectedFile { uid: string; file: File; previewUrl?: string }
+interface SelectedFile { uid: string; file: File; previewUrl?: string; previewFailed?: boolean }
 interface RecognitionScheme { key: string; provider: ProviderDef; feature: FeatureDef }
 
 const GOALS: { id: Goal; name: string; desc: string; output: string; icon: JSX.Element }[] = [
@@ -83,16 +83,26 @@ export default function ImageRecognitionStudio() {
   const [error, setError] = useState('');
   const [submittedIds, setSubmittedIds] = useState<string[]>([]);
 
+  const loadCatalog = useCallback(async () => {
+    setLoadingCatalog(true);
+    setCatalogError('');
+    try {
+      const res = await catalogApi.get();
+      setProviders(res.providers);
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : '无法读取识别模型');
+    } finally {
+      setLoadingCatalog(false);
+    }
+  }, []);
+
   useEffect(() => {
-    catalogApi.get()
-      .then((res) => setProviders(res.providers))
-      .catch((err) => setCatalogError(err instanceof Error ? err.message : '无法读取识别模型'))
-      .finally(() => setLoadingCatalog(false));
+    void loadCatalog();
     return () => {
       previewUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
       previewUrlsRef.current = [];
     };
-  }, []);
+  }, [loadCatalog]);
 
   const schemes = useMemo<RecognitionScheme[]>(() => {
     const providerMap = new Map(providers.map((provider) => [provider.id, provider]));
@@ -141,6 +151,7 @@ export default function ImageRecognitionStudio() {
   );
 
   const addFiles = useCallback((incoming: File[]) => {
+    if (busy) return;
     setError('');
     setSubmittedIds([]);
     const accepted = incoming.filter((file) => IMAGE_OR_PDF.includes(extOf(file.name)));
@@ -148,18 +159,26 @@ export default function ImageRecognitionStudio() {
     const room = Math.max(0, 5 - items.length);
     if (accepted.length > room) setError('一次最多提交 5 个文件，每个文件会创建独立任务。');
     const next = accepted.slice(0, room).map((file) => {
-      const previewUrl = file.type.startsWith('image/') || (IMAGE_OR_PDF.includes(extOf(file.name)) && extOf(file.name) !== 'pdf')
-        ? URL.createObjectURL(file)
-        : undefined;
+      const ext = extOf(file.name);
+      const mime = file.type.toLowerCase();
+      const canPreview = ext !== 'pdf'
+        && ext !== 'tif'
+        && ext !== 'tiff'
+        && mime !== 'image/tiff'
+        && mime !== 'image/tif'
+        && (mime.startsWith('image/') || IMAGE_OR_PDF.includes(ext));
+      const previewUrl = canPreview ? URL.createObjectURL(file) : undefined;
       if (previewUrl) previewUrlsRef.current.push(previewUrl);
       return { uid: uid(), file, previewUrl };
     });
     if (next.length) setItems((prev) => [...prev, ...next]);
-  }, [items.length]);
+  }, [busy, items.length]);
 
   useEffect(() => {
     if (loadingCatalog || Boolean(catalogError) || busy) return;
     const handlePaste = (event: ClipboardEvent) => {
+      if (busy) return;
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]') !== null) return;
       const clipboardItems = Array.from(event.clipboardData?.items || []);
       const fromItems = clipboardItems
         .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
@@ -177,34 +196,36 @@ export default function ImageRecognitionStudio() {
   }, [loadingCatalog, catalogError, busy, addFiles]);
 
   const removeItem = (id: string) => {
-    setItems((prev) => {
-      const target = prev.find((item) => item.uid === id);
-      if (target?.previewUrl) {
-        URL.revokeObjectURL(target.previewUrl);
-        previewUrlsRef.current = previewUrlsRef.current.filter((url) => url !== target.previewUrl);
-      }
-      return prev.filter((item) => item.uid !== id);
-    });
+    if (busy) return;
+    const target = items.find((item) => item.uid === id);
+    if (target?.previewUrl) {
+      URL.revokeObjectURL(target.previewUrl);
+      previewUrlsRef.current = previewUrlsRef.current.filter((url) => url !== target.previewUrl);
+    }
+    setItems((prev) => prev.filter((item) => item.uid !== id));
     setSubmittedIds([]);
   };
 
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
+    if (busy) return;
     addFiles(Array.from(event.dataTransfer.files || []));
   };
 
-  const canSubmit = Boolean(activeScheme && activeModel && items.length > 0 && !incompatible.length && !tooLarge.length && !busy && !submittedIds.length);
+  const canSubmit = Boolean(activeScheme && activeModel && items.length > 0 && !incompatible.length && !tooLarge.length && !busy);
 
   const submit = async () => {
     if (!canSubmit || !activeScheme || !activeModel) return;
+    const batch = [...items];
+    const priorSubmitted = submittedIds.length;
     setBusy(true);
     setError('');
-    setSubmittedIds([]);
     const created: string[] = [];
     try {
-      for (let index = 0; index < items.length; index += 1) {
-        setProgressText(`正在提交 ${index + 1} / ${items.length}：${items[index].file.name}`);
+      for (let index = 0; index < batch.length; index += 1) {
+        const current = batch[index];
+        setProgressText(`正在提交 ${index + 1} / ${batch.length}：${current.file.name}`);
         const options = defaultOptions(activeModel);
         if (goal === 'text' && activeScheme.provider.id === 'paddle' && activeScheme.feature.id === 'ocr') {
           options.visualize = false;
@@ -219,17 +240,23 @@ export default function ImageRecognitionStudio() {
         form.set('model', activeModel.id);
         form.set('input_mode', 'upload');
         form.set('options', JSON.stringify(options));
-        form.set('file', items[index].file);
+        form.set('file', current.file);
         const response = await jobsApi.create(form);
         created.push(response.job.id);
+        if (current.previewUrl) {
+          URL.revokeObjectURL(current.previewUrl);
+          previewUrlsRef.current = previewUrlsRef.current.filter((url) => url !== current.previewUrl);
+        }
+        setItems((prev) => prev.filter((item) => item.uid !== current.uid));
       }
-      setSubmittedIds(created);
-      if (created.length === 1) navigate(`/app/jobs/${created[0]}`);
+      setSubmittedIds((prev) => [...prev, ...created]);
+      if (created.length === 1 && priorSubmitted === 0) navigate(`/app/jobs/${created[0]}`);
       else navigate('/app/jobs');
     } catch (err) {
-      setSubmittedIds(created);
-      setError(created.length
-        ? `已提交 ${created.length} 个任务，后续文件提交失败：${err instanceof Error ? err.message : '未知错误'}`
+      if (created.length) setSubmittedIds((prev) => [...prev, ...created]);
+      const totalCreated = priorSubmitted + created.length;
+      setError(totalCreated > 0
+        ? `已提交 ${totalCreated} 个任务，剩余文件提交失败：${err instanceof Error ? err.message : '未知错误'}（可直接重试剩余文件）`
         : (err instanceof Error ? err.message : '图片识别任务提交失败'));
     } finally {
       setBusy(false);
@@ -238,7 +265,22 @@ export default function ImageRecognitionStudio() {
   };
 
   if (loadingCatalog) return <div className="panel"><PageLoading label="正在加载识别与文字提取模型" /></div>;
-  if (catalogError) return <div className="form-error form-error--box">{catalogError}</div>;
+  if (catalogError) {
+    return (
+      <div className="panel" style={{ padding: 24 }}>
+        <div className="error-banner" style={{ marginTop: 0 }}>
+          <Info size={20} />
+          <div style={{ flex: 1 }}>
+            <strong>识别模型加载失败</strong>
+            <p>{catalogError}</p>
+          </div>
+          <button type="button" className="button button--secondary button--small" onClick={() => void loadCatalog()}>
+            <RefreshCw size={14} /> 重试
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="recognition-layout">
@@ -247,7 +289,7 @@ export default function ImageRecognitionStudio() {
           <div className="pdf-step__title"><span>01</span><div><h2>选择识别用途</h2><p>同一个文件可做纯文字提取、保留版面的文档解析，或直接转换成 Word。</p></div></div>
           <div className="recognition-goal-grid">
             {GOALS.map((item) => (
-              <button key={item.id} className={`recognition-goal ${goal === item.id ? 'active' : ''}`} onClick={() => { setGoal(item.id); setSchemeKey(''); setModelId(''); setError(''); setSubmittedIds([]); }}>
+              <button type="button" key={item.id} disabled={busy} className={`recognition-goal ${goal === item.id ? 'active' : ''}`} onClick={() => { setGoal(item.id); setSchemeKey(''); setModelId(''); setError(''); setSubmittedIds([]); }}>
                 <span>{item.icon}</span><div><strong>{item.name}</strong><small>{item.desc}</small><em>{item.output}</em></div>
               </button>
             ))}
@@ -256,8 +298,15 @@ export default function ImageRecognitionStudio() {
 
         <section className="panel recognition-step">
           <div className="pdf-step__title"><span>02</span><div><h2>上传 PDF 或图片</h2><p>支持 PDF、PNG、JPG、WEBP、BMP、TIF；一次最多 5 个文件，每个文件创建独立识别任务。</p></div></div>
-          <div className={`recognition-dropzone ${dragging ? 'dragging' : ''}`} onClick={() => inputRef.current?.click()} onDragOver={(event) => { event.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={onDrop}>
-            <input ref={inputRef} type="file" accept={FILE_ACCEPT} multiple hidden onChange={(event) => { addFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
+          <div
+            className={`recognition-dropzone ${dragging ? 'dragging' : ''} ${busy ? 'disabled' : ''}`}
+            aria-disabled={busy}
+            onClick={() => { if (!busy) inputRef.current?.click(); }}
+            onDragOver={(event) => { event.preventDefault(); if (!busy) setDragging(true); }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={onDrop}
+          >
+            <input ref={inputRef} type="file" accept={FILE_ACCEPT} multiple hidden disabled={busy} onChange={(event) => { addFiles(Array.from(event.target.files || [])); event.target.value = ''; }} />
             <span className="dropzone__icon"><ImagePlus size={26} /></span>
             <strong>拖拽图片或 PDF 到这里</strong>
             <p>也可以点击选择文件；不会在浏览器内修改原文件。</p>
@@ -272,7 +321,17 @@ export default function ImageRecognitionStudio() {
                 return (
                   <div className={`recognition-file ${!supported || !sizeOk ? 'invalid' : ''}`} key={item.uid}>
                     <div className="recognition-file__preview">
-                      {item.previewUrl ? <img src={item.previewUrl} alt={item.file.name} /> : <FileText size={25} />}
+                      {item.previewUrl && !item.previewFailed ? (
+                        <img
+                          src={item.previewUrl}
+                          alt={item.file.name}
+                          onError={() => setItems((prev) => prev.map((x) => (x.uid === item.uid ? { ...x, previewFailed: true } : x)))}
+                        />
+                      ) : ext === 'pdf' ? (
+                        <FileText size={25} />
+                      ) : (
+                        <FileImage size={25} />
+                      )}
                     </div>
                     <div className="recognition-file__info"><strong>{item.file.name}</strong><small>{formatBytes(item.file.size)} · {ext.toUpperCase()}</small>{!supported && <em>当前模型不支持此格式</em>}{!sizeOk && <em>超过 {maxMb} MB 限制</em>}</div>
                     <button type="button" className="icon-button" aria-label="移除文件" onClick={() => removeItem(item.uid)} disabled={busy}><Trash2 size={16} /></button>
@@ -287,7 +346,7 @@ export default function ImageRecognitionStudio() {
           <div className="pdf-step__title"><span>03</span><div><h2>选择识别引擎与模型</h2><p>PaddleOCR 适合通用 OCR 与文档解析；MinerU 适合复杂版面、公式与表格。</p></div></div>
           <div className="recognition-scheme-grid">
             {schemes.map((scheme) => (
-              <button key={scheme.key} className={`recognition-scheme ${activeScheme?.key === scheme.key ? 'active' : ''}`} onClick={() => { setSchemeKey(scheme.key); setModelId(''); setError(''); }}>
+              <button type="button" key={scheme.key} disabled={busy} className={`recognition-scheme ${activeScheme?.key === scheme.key ? 'active' : ''}`} onClick={() => { setSchemeKey(scheme.key); setModelId(''); setError(''); }}>
                 <ProviderMark provider={scheme.provider.id} /><div><span>{scheme.provider.name}</span><strong>{scheme.feature.name}</strong><small>{scheme.feature.description}</small></div>
                 {scheme.feature.tag && <em>{scheme.feature.tag}</em>}
               </button>
@@ -299,7 +358,7 @@ export default function ImageRecognitionStudio() {
               <div className="recognition-subtitle"><CheckCircle2 size={15} /><span>选择模型</span><small>{activeScheme?.provider.name} · {activeScheme?.feature.name}</small></div>
               <div className="model-choice-grid recognition-model-grid">
                 {models.map((model) => (
-                  <button key={model.id} className={`model-choice ${activeModel?.id === model.id ? 'selected' : ''}`} onClick={() => { setModelId(model.id); setError(''); }}>
+                  <button type="button" key={model.id} disabled={busy} className={`model-choice ${activeModel?.id === model.id ? 'selected' : ''}`} onClick={() => { setModelId(model.id); setError(''); }}>
                     <div className="model-choice__head"><strong>{model.name}</strong>{model.tag && <em>{model.tag}</em>}<span className="model-radio">{activeModel?.id === model.id && <i />}</span></div>
                     <p>{model.description}</p>
                   </button>
@@ -309,7 +368,7 @@ export default function ImageRecognitionStudio() {
           )}
         </section>
 
-        {error && <div className="form-error form-error--box">{error}{submittedIds.length > 0 && <button className="button button--subtle button--small" onClick={() => navigate('/app/jobs')}>查看已提交任务</button>}</div>}
+        {error && <div className="form-error form-error--box">{error}{submittedIds.length > 0 && <button type="button" className="button button--subtle button--small" onClick={() => navigate('/app/jobs')}>查看已提交任务</button>}</div>}
       </main>
 
       <aside className="recognition-aside">
@@ -331,7 +390,7 @@ export default function ImageRecognitionStudio() {
             <span>{canSubmit ? <CheckCircle2 size={16} /> : <Info size={16} />}</span>
             <div><strong>{canSubmit ? '识别方案已就绪' : busy ? '正在提交任务' : '等待选择文件与模型'}</strong><span>{canSubmit ? '提交后会自动轮询识别进度，完成后可预览并下载结果。' : busy ? progressText : '请上传图片或 PDF，并选择可用的识别模型。'}</span></div>
           </div>
-          <button className="button button--primary button--wide button--lg" disabled={!canSubmit} onClick={() => void submit()}>
+          <button type="button" className="button button--primary button--wide button--lg" disabled={!canSubmit} onClick={() => void submit()}>
             {busy ? <><span className="button-spinner" />{progressText || '正在提交…'}</> : <>开始识别 <ArrowRight size={18} /></>}
           </button>
           <p className="summary-note">提交后文件会发送给你选择的第三方识别服务处理；每个文件单独计为一次识别任务。</p>

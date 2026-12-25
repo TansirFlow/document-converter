@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  ArrowLeft, ArrowRight, Check, ChevronDown, FileText, Gauge, Globe2, Info, Sparkles, UploadCloud, X,
+  ArrowLeft, ArrowRight, Check, ChevronDown, FileText, Gauge, Globe2, Info, RefreshCw, Sparkles, UploadCloud, X,
 } from 'lucide-react';
 import { catalogApi, jobsApi } from '../api';
 import {
@@ -27,9 +27,9 @@ function mimeToImageExt(mime: string): string {
   return 'png';
 }
 
-function normalizePastedImage(raw: File): File {
+function normalizePastedImage(raw: File, allowedExtensions: string[]): File {
   const ext = fileExt(raw.name);
-  if (raw.name && ext) return raw;
+  if (raw.name && ext && allowedExtensions.includes(ext)) return raw;
   const fallbackExt = mimeToImageExt(raw.type);
   const name = `pasted-image-${Date.now()}.${fallbackExt}`;
   return new File([raw], name, {
@@ -41,10 +41,12 @@ function normalizePastedImage(raw: File): File {
 export default function NewJobPage() {
   const navigate = useNavigate();
   const [search] = useSearchParams();
+  const urlProvider = search.get('provider') || '';
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [providers, setProviders] = useState<ProviderDef[]>([]);
   const [loading, setLoading] = useState(true);
-  const [providerId, setProviderId] = useState(search.get('provider') || 'mineru');
+  const [catalogError, setCatalogError] = useState('');
+  const [providerId, setProviderId] = useState(urlProvider || 'mineru');
   const [featureId, setFeatureId] = useState('');
   const [modelId, setModelId] = useState('');
   const [inputMode, setInputMode] = useState<'upload' | 'url'>('upload');
@@ -55,9 +57,28 @@ export default function NewJobPage() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const loadCatalog = useCallback(async () => {
+    setLoading(true);
+    setCatalogError('');
+    try {
+      const res = await catalogApi.get();
+      setProviders(res.providers);
+      const nextProviderId =
+        res.providers.find((p) => p.id === urlProvider && p.enabled)?.id ||
+        res.providers.find((p) => p.enabled)?.id ||
+        res.providers[0]?.id ||
+        '';
+      setProviderId(nextProviderId);
+    } catch (err) {
+      setCatalogError(err instanceof Error ? err.message : '无法加载识别引擎列表');
+    } finally {
+      setLoading(false);
+    }
+  }, [urlProvider]);
+
   useEffect(() => {
-    catalogApi.get().then((res) => setProviders(res.providers)).catch((err) => setError(err.message)).finally(() => setLoading(false));
-  }, []);
+    void loadCatalog();
+  }, [loadCatalog]);
 
   const provider = useMemo(() => providers.find((p) => p.id === providerId) || null, [providers, providerId]);
   const feature = useMemo<FeatureDef | null>(() => provider?.features.find((f) => f.id === featureId) || null, [provider, featureId]);
@@ -120,8 +141,10 @@ export default function NewJobPage() {
   }, [modelId, featureId, providerId, model, feature]);
 
   useEffect(() => {
-    if (inputMode !== 'upload' || !supportsImagePaste) return;
+    if (inputMode !== 'upload' || !supportsImagePaste || busy) return;
     const handlePaste = (event: ClipboardEvent) => {
+      if (busy) return;
+      if (event.target instanceof HTMLElement && event.target.closest('input, textarea, [contenteditable="true"]') !== null) return;
       const clipboardItems = Array.from(event.clipboardData?.items || []);
       const fromItems = clipboardItems
         .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
@@ -132,13 +155,29 @@ export default function NewJobPage() {
         : Array.from(event.clipboardData?.files || []).filter((item) => item.type.startsWith('image/'));
       if (!imageFiles.length) return;
       event.preventDefault();
-      pickFile(normalizePastedImage(imageFiles[0]));
+      pickFile(normalizePastedImage(imageFiles[0], model?.extensions || []));
     };
     window.addEventListener('paste', handlePaste);
     return () => window.removeEventListener('paste', handlePaste);
-  }, [inputMode, supportsImagePaste, pickFile]);
+  }, [inputMode, supportsImagePaste, busy, pickFile, model]);
 
   if (loading) return <PageLoading label="正在加载识别引擎" />;
+  if (catalogError) {
+    return (
+      <div className="panel" style={{ padding: 24 }}>
+        <div className="error-banner" style={{ marginTop: 0 }}>
+          <Info size={20} />
+          <div style={{ flex: 1 }}>
+            <strong>识别引擎加载失败</strong>
+            <p>{catalogError}</p>
+          </div>
+          <button type="button" className="button button--secondary button--small" onClick={() => void loadCatalog()}>
+            <RefreshCw size={14} /> 重试
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (!provider) return <EmptyState title="没有可用供应商" description="请联系管理员启用供应商。" />;
 
   const selectedFeature = feature;

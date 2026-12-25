@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import timedelta
@@ -28,13 +29,15 @@ from ..security import (
 from ..serializers import user_public
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
+_rate_lock = threading.Lock()
 _failed_logins: dict[str, deque[float]] = defaultdict(deque)
 _failed_login_ips: dict[str, deque[float]] = defaultdict(deque)
+_failed_login_emails: dict[str, deque[float]] = defaultdict(deque)
 _register_attempts: dict[str, deque[float]] = defaultdict(deque)
 _MAX_RATE_KEYS = 4096
 
 
-def _prune_bucket(store: dict[str, deque[float]], window_seconds: float) -> None:
+def _prune_bucket_unlocked(store: dict[str, deque[float]], window_seconds: float) -> None:
     if len(store) < _MAX_RATE_KEYS:
         return
     cutoff = time.time() - window_seconds
@@ -45,7 +48,7 @@ def _prune_bucket(store: dict[str, deque[float]], window_seconds: float) -> None
         store.pop(next(iter(store)), None)
 
 
-def _too_many_in_bucket(store: dict[str, deque[float]], key: str, limit: int, window_seconds: float) -> bool:
+def _too_many_in_bucket_unlocked(store: dict[str, deque[float]], key: str, limit: int, window_seconds: float) -> bool:
     dq = store.get(key)
     if not dq:
         return False
@@ -58,21 +61,41 @@ def _too_many_in_bucket(store: dict[str, deque[float]], key: str, limit: int, wi
     return len(dq) >= limit
 
 
-def _record_in_bucket(store: dict[str, deque[float]], key: str, window_seconds: float) -> None:
-    _prune_bucket(store, window_seconds)
+def _record_in_bucket_unlocked(store: dict[str, deque[float]], key: str, window_seconds: float) -> None:
+    _prune_bucket_unlocked(store, window_seconds)
     store[key].append(time.time())
 
 
-def _too_many_attempts(key: str, ip: str) -> bool:
-    return (
-        _too_many_in_bucket(_failed_logins, key, 8, 600)
-        or _too_many_in_bucket(_failed_login_ips, ip, 30, 600)
-    )
+def _too_many_in_bucket(store: dict[str, deque[float]], key: str, limit: int, window_seconds: float) -> bool:
+    with _rate_lock:
+        return _too_many_in_bucket_unlocked(store, key, limit, window_seconds)
 
 
-def _record_failed_login(key: str, ip: str) -> None:
-    _record_in_bucket(_failed_logins, key, 600)
-    _record_in_bucket(_failed_login_ips, ip, 600)
+def _record_in_bucket(store: dict[str, deque[float]], key: str, window_seconds: float) -> None:
+    with _rate_lock:
+        _record_in_bucket_unlocked(store, key, window_seconds)
+
+
+def _too_many_attempts(key: str, ip: str, email: str = "") -> bool:
+    with _rate_lock:
+        return (
+            _too_many_in_bucket_unlocked(_failed_logins, key, 8, 600)
+            or _too_many_in_bucket_unlocked(_failed_login_ips, ip, 30, 600)
+            or (bool(email) and _too_many_in_bucket_unlocked(_failed_login_emails, email, 20, 900))
+        )
+
+
+def _record_failed_login(key: str, ip: str, email: str = "") -> None:
+    with _rate_lock:
+        _record_in_bucket_unlocked(_failed_logins, key, 600)
+        _record_in_bucket_unlocked(_failed_login_ips, ip, 600)
+        if email:
+            _record_in_bucket_unlocked(_failed_login_emails, email, 900)
+
+
+def _clear_failed_login(key: str) -> None:
+    with _rate_lock:
+        _failed_logins.pop(key, None)
 
 
 def _set_cookie(response: Response, token: str) -> None:
@@ -166,15 +189,15 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
     email = normalize_email(payload.email)
     ip = client_ip(request)
     limit_key = f"{ip}:{email}"
-    if _too_many_attempts(limit_key, ip):
+    if _too_many_attempts(limit_key, ip, email):
         raise HTTPException(status_code=429, detail="登录失败次数过多，请 10 分钟后再试")
     user = db.scalar(select(User).where(User.email == email))
     if not user or not verify_password(payload.password, user.password_hash):
-        _record_failed_login(limit_key, ip)
+        _record_failed_login(limit_key, ip, email)
         raise HTTPException(status_code=401, detail="邮箱或密码不正确")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账户已被管理员停用")
-    _failed_logins.pop(limit_key, None)
+    _clear_failed_login(limit_key)
     user.last_login_at = utcnow()
     csrf, session = _create_session(db, user, request, response)
     _audit(db, user.id, "auth.login", request, str(user.id))

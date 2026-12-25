@@ -1,5 +1,5 @@
 import 'katex/dist/katex.min.css';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -14,68 +14,214 @@ import type { Job, JobResult } from '../types';
 
 type Tab = 'preview' | 'source' | 'pages' | 'json' | 'images';
 
-const HTML_ENTITIES: Record<string, string> = {
-  '&amp;': '&',
-  '&lt;': '<',
-  '&gt;': '>',
-  '&quot;': '"',
-  '&#39;': "'",
-  '&apos;': "'",
-  '&nbsp;': ' ',
-};
-
-function decodeHtmlEntities(input: string): string {
-  return input.replace(/&(?:amp|lt|gt|quot|apos|nbsp|#39);/gi, (entity) => HTML_ENTITIES[entity.toLowerCase()] ?? entity);
+function isSafeImageSrc(src: string): boolean {
+  return src.startsWith('/api/jobs/') || src.startsWith('http://') || src.startsWith('https://');
 }
 
-function convertSingleHtmlTable(tableInner: string): string {
-  const sanitized = tableInner.replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, '');
-  const rows: string[][] = [];
-  const rowRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
-  let rowMatch: RegExpExecArray | null;
-  while ((rowMatch = rowRegex.exec(sanitized)) !== null) {
-    const cells: string[] = [];
-    const cellRegex = /<(?:th|td)\b([^>]*)>([\s\S]*?)<\/(?:th|td)>/gi;
-    let cellMatch: RegExpExecArray | null;
-    while ((cellMatch = cellRegex.exec(rowMatch[1])) !== null) {
-      const attrs = cellMatch[1] || '';
-      const cellHtml = cellMatch[2] || '';
-      const cleaned = cellHtml
-        .replace(/<br\s*\/?>/gi, ' ')
-        .replace(/<\/(?:p|div|li|h[1-6])>/gi, ' ')
-        .replace(/<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>|<[!?][^>]*>/g, '');
-      const text = decodeHtmlEntities(cleaned)
-        .replace(/\s+/g, ' ')
-        .trim()
-        .replace(/\|/g, '\\|');
-      const colspanMatch = attrs.match(/\bcolspan\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i);
-      const rawSpan = colspanMatch ? Number(colspanMatch[1] || colspanMatch[2] || colspanMatch[3]) : 1;
-      const colspan = Number.isFinite(rawSpan) ? Math.min(Math.max(1, rawSpan), 50) : 1;
-      cells.push(text);
-      for (let i = 1; i < colspan; i += 1) cells.push('');
-    }
-    if (cells.length > 0) rows.push(cells);
+function formatMarkdownImage(src: string, alt: string): string {
+  const safeSrc = src.replace(/\s/g, '%20').replace(/\(/g, '%28').replace(/\)/g, '%29');
+  const safeAlt = alt.replace(/[\r\n]+/g, ' ').replace(/[\[\]]/g, '').trim();
+  return `![${safeAlt}](${safeSrc})`;
+}
+
+function escapeGfmPipes(text: string): string {
+  return text.replace(/(\\*)\|/g, (_m, slashes: string) => (slashes.length % 2 === 1 ? `${slashes}|` : `${slashes}\\|`));
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function extractNodeMarkdown(node: ChildNode): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const el = node as Element;
+  const tag = el.tagName.toUpperCase();
+  if (tag === 'SCRIPT' || tag === 'STYLE') return '';
+  if (tag === 'BR') return ' ';
+  if (tag === 'IMG') {
+    const src = (el.getAttribute('src') || '').trim();
+    if (!isSafeImageSrc(src)) return '';
+    return ` ${formatMarkdownImage(src, el.getAttribute('alt') || '')} `;
   }
-  if (!rows.length) return '';
-  const colCount = Math.max(...rows.map((r) => r.length));
-  if (colCount === 0) return '';
+  const inner = Array.from(el.childNodes).map(extractNodeMarkdown).join('');
+  if (tag === 'P' || tag === 'DIV' || tag === 'LI' || tag === 'TR' || tag === 'TD' || tag === 'TH' || tag === 'BLOCKQUOTE' || /^H[1-6]$/.test(tag)) {
+    return ` ${inner} `;
+  }
+  return inner;
+}
+
+function replaceBalancedTables(input: string, convert: (block: string) => string): string {
+  const tagRe = /<\/?table\b[^>]*>/gi;
+  let out = '';
+  let cursor = 0;
+  let depth = 0;
+  let blockStart = -1;
+  let match: RegExpExecArray | null;
+
+  while ((match = tagRe.exec(input)) !== null) {
+    const raw = match[0];
+    const isClose = raw.startsWith('</');
+    const isSelfClose = !isClose && /\/>\s*$/.test(raw);
+    if (isSelfClose) continue;
+
+    if (!isClose) {
+      if (depth === 0) {
+        out += input.slice(cursor, match.index);
+        blockStart = match.index;
+      }
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
+      if (depth === 0 && blockStart >= 0) {
+        const block = input.slice(blockStart, tagRe.lastIndex);
+        out += convert(block);
+        cursor = tagRe.lastIndex;
+        blockStart = -1;
+      }
+    }
+  }
+
+  if (depth > 0 && blockStart >= 0) {
+    out += input.slice(blockStart);
+  } else {
+    out += input.slice(cursor);
+  }
+  return out;
+}
+
+function convertTableBlock(block: string, restoreInCell: (text: string) => string): string {
+  if (typeof DOMParser === 'undefined') return block;
+  const doc = new DOMParser().parseFromString(block, 'text/html');
+  const table = doc.querySelector('table');
+  if (!table) return '';
+
+  const trList: Element[] = [];
+  Array.from(table.children).forEach((child) => {
+    const tag = child.tagName.toUpperCase();
+    if (tag === 'TR') {
+      trList.push(child);
+    } else if (tag === 'THEAD' || tag === 'TBODY' || tag === 'TFOOT') {
+      Array.from(child.children).forEach((sub) => {
+        if (sub.tagName.toUpperCase() === 'TR') trList.push(sub);
+      });
+    }
+  });
+
+  const validRows = trList.filter((tr) =>
+    Array.from(tr.children).some((el) => el.tagName === 'TD' || el.tagName === 'TH'),
+  );
+  if (!validRows.length) return '';
+
+  const grid: string[][] = [];
+  const occupied: boolean[][] = [];
+
+  validRows.forEach((tr, rowIdx) => {
+    if (!grid[rowIdx]) grid[rowIdx] = [];
+    if (!occupied[rowIdx]) occupied[rowIdx] = [];
+    let colIdx = 0;
+    const cells = Array.from(tr.children).filter((el) => el.tagName === 'TD' || el.tagName === 'TH');
+    cells.forEach((cell) => {
+      while (occupied[rowIdx][colIdx]) colIdx += 1;
+      const rawColspan = Number.parseInt(cell.getAttribute('colspan') || '1', 10);
+      const rawRowspan = Number.parseInt(cell.getAttribute('rowspan') || '1', 10);
+      const colspan = Number.isFinite(rawColspan) ? Math.min(Math.max(1, rawColspan), 50) : 1;
+      const rowspan = Number.isFinite(rawRowspan)
+        ? Math.min(Math.max(1, rawRowspan), Math.max(1, validRows.length - rowIdx), 50)
+        : 1;
+      const rawText = extractNodeMarkdown(cell).replace(/\s+/g, ' ').trim();
+      const text = escapeGfmPipes(restoreInCell(rawText));
+      for (let r = 0; r < rowspan; r += 1) {
+        const targetRow = rowIdx + r;
+        if (!grid[targetRow]) grid[targetRow] = [];
+        if (!occupied[targetRow]) occupied[targetRow] = [];
+        for (let c = 0; c < colspan; c += 1) {
+          const targetCol = colIdx + c;
+          occupied[targetRow][targetCol] = true;
+          grid[targetRow][targetCol] = r === 0 && c === 0 ? text : '';
+        }
+      }
+      colIdx += colspan;
+    });
+  });
+
+  const colCount = Math.max(0, ...grid.map((r) => r.length));
+  if (!grid.length || colCount === 0) return '';
   const pad = (row: string[]) => Array.from({ length: colCount }, (_, idx) => row[idx] ?? '');
-  const header = `| ${pad(rows[0]).join(' | ')} |`;
+  const header = `| ${pad(grid[0]).join(' | ')} |`;
   const divider = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
-  const body = rows.slice(1).map((row) => `| ${pad(row).join(' | ')} |`);
+  const body = grid.slice(1).map((row) => `| ${pad(row).join(' | ')} |`);
   return `\n\n${[header, divider, ...body].join('\n')}\n\n`;
 }
 
+function imgTagToMarkdown(imgHtml: string): string | null {
+  if (typeof DOMParser === 'undefined') return null;
+  const doc = new DOMParser().parseFromString(imgHtml, 'text/html');
+  const img = doc.querySelector('img');
+  if (!img) return null;
+  const src = (img.getAttribute('src') || '').trim();
+  if (!isSafeImageSrc(src)) return null;
+  return formatMarkdownImage(src, img.getAttribute('alt') || '');
+}
+
 export function htmlTablesToMarkdown(md: string): string {
-  if (!md || !/<table\b/i.test(md)) return md;
-  return md.replace(
-    /(```[\s\S]*?```|~~~[\s\S]*?~~~)|<table\b[^>]*>([\s\S]*?)<\/table>/gi,
-    (_full, codeFence: string | undefined, tableInner: string | undefined) => {
-      if (codeFence) return codeFence;
-      if (!tableInner) return '';
-      return convertSingleHtmlTable(tableInner);
-    },
+  if (!md || (!/<table\b/i.test(md) && !/<img\b/i.test(md))) return md;
+
+  let sentinel = '\uE000';
+  while (md.includes(sentinel)) sentinel += '\uE000';
+  const tokenOpen = `${sentinel}P`;
+  const tokenClose = sentinel;
+  const placeholders: string[] = [];
+  const stash = (value: string) => {
+    const idx = placeholders.length;
+    placeholders.push(value);
+    return `${tokenOpen}${idx}${tokenClose}`;
+  };
+
+  let working = md;
+  // 1. Protect fenced code blocks
+  working = working.replace(
+    /(^|\n)(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:\n\2[ \t]*(?=\n|$)|$)/g,
+    (full, lead: string) => `${lead}${stash(full.slice(lead.length))}`,
   );
+  // 2. Protect inline code spans
+  working = working.replace(
+    /(`+)(?!`)(?:(?!\n\n)[\s\S])+?(?<!`)\1(?!`)/g,
+    (full) => stash(full),
+  );
+  // 3. Protect display math ($$...$$)
+  working = working.replace(
+    /(?<!\\)\$\$[\s\S]+?(?<!\\)\$\$/g,
+    (full) => stash(full),
+  );
+  // 4. Protect inline math ($...$)
+  working = working.replace(
+    /(?<!\\)\$(?!\$)(?!\s)(?:\\.|[^$\\\n])+(?<!\s)(?<!\\)\$(?!\$)/g,
+    (full) => stash(full),
+  );
+
+  const tokenRe = new RegExp(`${escapeRegExp(tokenOpen)}(\\d+)${escapeRegExp(tokenClose)}`, 'g');
+  const restoreInCell = (text: string) =>
+    text.replace(tokenRe, (_m, idxStr: string) => (placeholders[Number(idxStr)] ?? '').replace(/[\r\n]+/g, ' '));
+
+  if (/<table\b/i.test(working)) {
+    working = replaceBalancedTables(working, (block) => convertTableBlock(block, restoreInCell));
+  }
+
+  if (/<img\b/i.test(working)) {
+    working = working.replace(
+      /<(?:div|p|figure)\b[^>]*>\s*((?:<img\b[^>]*>\s*)+)<\/(?:div|p|figure)>/gi,
+      (full, imgsHtml: string) => {
+        const imgTags = imgsHtml.match(/<img\b[^>]*>/gi) || [];
+        const converted = imgTags.map(imgTagToMarkdown);
+        if (!converted.length || converted.some((item) => item === null)) return full;
+        return `\n\n${converted.join('\n\n')}\n\n`;
+      },
+    );
+    working = working.replace(/<img\b[^>]*>/gi, (tag) => imgTagToMarkdown(tag) ?? tag);
+  }
+
+  return working.replace(tokenRe, (_m, idxStr: string) => placeholders[Number(idxStr)] ?? '');
 }
 
 export default function JobDetailPage() {
@@ -83,6 +229,8 @@ export default function JobDetailPage() {
   const navigate = useNavigate();
   const [job, setJob] = useState<Job | null>(null);
   const [result, setResult] = useState<JobResult | null>(null);
+  const [resultError, setResultError] = useState('');
+  const [reloadingResult, setReloadingResult] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [tab, setTab] = useState<Tab>('preview');
@@ -91,26 +239,67 @@ export default function JobDetailPage() {
   const [copiedPage, setCopiedPage] = useState<number | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [exportingWord, setExportingWord] = useState(false);
+  const reqIdRef = useRef(0);
+  const pollingRef = useRef(false);
+  const copyTimerRef = useRef<number | null>(null);
+  const copyPageTimerRef = useRef<number | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    if (copyPageTimerRef.current !== null) window.clearTimeout(copyPageTimerRef.current);
+  }, []);
 
   const load = useCallback(async (quiet = false) => {
-    if (!quiet) setLoading(true);
+    if (quiet && pollingRef.current) return;
+    const reqId = ++reqIdRef.current;
+    if (quiet) pollingRef.current = true;
+    else setLoading(true);
     try {
       const res = await jobsApi.get(id);
+      if (reqId !== reqIdRef.current) return;
       setJob(res.job);
-      if (res.job.status === 'succeeded' && res.job.taskType !== 'pdf') {
-        const resultData = await jobsApi.result(id);
-        setResult(resultData);
-      }
       if (!quiet) setError('');
+      if (res.job.status === 'succeeded' && res.job.taskType !== 'pdf') {
+        try {
+          const resultData = await jobsApi.result(id);
+          if (reqId !== reqIdRef.current) return;
+          setResult(resultData);
+          setResultError('');
+        } catch (resErr) {
+          if (reqId !== reqIdRef.current) return;
+          setResultError(resErr instanceof Error ? resErr.message : '无法加载识别结果');
+        }
+      }
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       if (!quiet) setError(err instanceof Error ? err.message : '无法读取任务');
     } finally {
-      if (!quiet) setLoading(false);
+      if (quiet) pollingRef.current = false;
+      if (!quiet && reqId === reqIdRef.current) setLoading(false);
+    }
+  }, [id]);
+
+  const reloadResult = useCallback(async () => {
+    const reqId = reqIdRef.current;
+    setReloadingResult(true);
+    setResultError('');
+    try {
+      const resultData = await jobsApi.result(id);
+      if (reqId !== reqIdRef.current) return;
+      setResult(resultData);
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      setResultError(err instanceof Error ? err.message : '无法加载识别结果');
+    } finally {
+      if (reqId === reqIdRef.current) setReloadingResult(false);
     }
   }, [id]);
 
   useEffect(() => {
+    pollingRef.current = false;
+    setJob(null);
     setResult(null);
+    setResultError('');
     setError('');
     setTab('preview');
     setPageIndex(0);
@@ -132,6 +321,7 @@ export default function JobDetailPage() {
   const currentPage = pages[Math.min(pageIndex, Math.max(0, pages.length - 1))];
   const combinedMarkdown = useMemo(() => pages.map((p) => p.markdown).join('\n\n'), [pages]);
   const renderedMarkdown = useMemo(() => htmlTablesToMarkdown(combinedMarkdown), [combinedMarkdown]);
+  const rawJson = useMemo(() => (tab === 'json' && result ? JSON.stringify(result, null, 2) : ''), [tab, result]);
   const artifactList = useMemo(() => {
     const map = new Map<string, NonNullable<typeof result>['artifacts'][number]>();
     (result?.artifacts || []).forEach((item) => map.set(item.path, item));
@@ -142,8 +332,15 @@ export default function JobDetailPage() {
     if (!result) return;
     const ok = await copyText(combinedMarkdown);
     if (ok) {
+      setError('');
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 1600);
+    } else {
+      setError('复制失败，请检查浏览器剪贴板权限或手动选中复制');
     }
   };
 
@@ -151,9 +348,16 @@ export default function JobDetailPage() {
     if (!currentPage) return;
     const ok = await copyText(currentPage.markdown || '');
     if (ok) {
+      setError('');
       const idx = currentPage.index;
       setCopiedPage(idx);
-      window.setTimeout(() => setCopiedPage((prev) => (prev === idx ? null : prev)), 1600);
+      if (copyPageTimerRef.current !== null) window.clearTimeout(copyPageTimerRef.current);
+      copyPageTimerRef.current = window.setTimeout(() => {
+        setCopiedPage((prev) => (prev === idx ? null : prev));
+        copyPageTimerRef.current = null;
+      }, 1600);
+    } else {
+      setError('复制失败，请检查浏览器剪贴板权限或手动选中复制');
     }
   };
 
@@ -188,11 +392,13 @@ export default function JobDetailPage() {
   const cancelJob = async () => {
     if (!job || !window.confirm('确认取消这个识别任务吗？供应商端可能仍会完成已提交的任务。')) return;
     setActionBusy(true);
+    setError('');
     try { const res = await jobsApi.cancel(job.id); setJob(res.job); await load(true); } catch (err) { setError(err instanceof Error ? err.message : '取消失败'); } finally { setActionBusy(false); }
   };
   const deleteJob = async () => {
     if (!job || !window.confirm('删除后将同时移除原始文件与识别结果，且无法恢复。确认继续？')) return;
     setActionBusy(true);
+    setError('');
     try { await jobsApi.remove(job.id); navigate('/app/jobs', { replace: true }); } catch (err) { setError(err instanceof Error ? err.message : '删除失败'); setActionBusy(false); }
   };
 
@@ -234,6 +440,8 @@ export default function JobDetailPage() {
           <div className="success-banner"><Check size={19} /><div><strong>{job.taskType === 'pdf' ? 'PDF 处理完成' : '文档识别完成'}</strong><span>{job.taskType === 'pdf' ? '生成的文件已保存在私有空间，可立即下载。' : '结果已保存在你的私有空间中，可预览或下载。'}</span></div></div>
         )}
       </section>
+
+      {error && <div className="form-error form-error--box">{error}</div>}
 
       <section className="detail-grid">
         <div className="panel job-info-panel">
@@ -291,6 +499,25 @@ export default function JobDetailPage() {
         </section>
       )}
 
+      {job.status === 'succeeded' && job.taskType !== 'pdf' && !result && (
+        <section className="panel result-panel">
+          {resultError ? (
+            <div className="error-banner" style={{ marginTop: 0 }}>
+              <XCircle size={20} />
+              <div style={{ flex: 1 }}>
+                <strong>识别结果加载失败</strong>
+                <p>{resultError}</p>
+              </div>
+              <button type="button" className="button button--secondary button--small" disabled={reloadingResult} onClick={() => void reloadResult()}>
+                <RotateCcw size={14} className={reloadingResult ? 'spin' : ''} /> {reloadingResult ? '正在加载…' : '重新加载结果'}
+              </button>
+            </div>
+          ) : (
+            <PageLoading label="正在加载识别结果" />
+          )}
+        </section>
+      )}
+
       {job.status === 'succeeded' && job.taskType !== 'pdf' && result && (
         <section className="panel result-panel">
           <div className="result-toolbar">
@@ -338,12 +565,10 @@ export default function JobDetailPage() {
               )}
             </div>
           )}
-          {tab === 'json' && <div className="raw-json"><pre>{JSON.stringify(result, null, 2)}</pre></div>}
+          {tab === 'json' && <div className="raw-json"><pre>{rawJson}</pre></div>}
           {tab === 'images' && <div className="gallery-grid">{artifactList.map((item) => <a href={item.url} target="_blank" rel="noreferrer" key={item.path} className="gallery-item"><img src={item.url} alt={item.label} loading="lazy" /><span>{item.label}</span></a>)}</div>}
         </section>
       )}
-
-      {error && <div className="form-error form-error--box">{error}</div>}
     </div>
   );
 }

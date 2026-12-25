@@ -3,9 +3,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import re
 import secrets
+import socket
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -13,6 +17,96 @@ from cryptography.fernet import Fernet, InvalidToken
 from .config import get_settings
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        if _is_disallowed_ip(ip.ipv4_mapped):
+            return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def validate_outbound_url(url: str, *, allow_private: bool = False, max_length: int = 4096) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("地址不能为空")
+    if len(cleaned) > max_length:
+        raise ValueError(f"地址长度不能超过 {max_length} 个字符")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("地址不能包含空白或控制字符")
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError("地址必须使用 http 或 https 协议")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("地址不允许包含内嵌账号或密码")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("地址端口号无效") from exc
+
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("地址缺少有效的主机名")
+
+    if not allow_private:
+        if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+            raise ValueError("不允许访问本机或内网域名")
+        ip_literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
+        try:
+            ip_literal = ipaddress.ip_address(host.split("%", 1)[0])
+        except ValueError:
+            ip_literal = None
+        if ip_literal is not None:
+            if _is_disallowed_ip(ip_literal):
+                raise ValueError("不允许访问内网、回环或保留 IP 地址")
+        else:
+            try:
+                addr_infos = socket.getaddrinfo(host, None)
+            except OSError:
+                addr_infos = []
+            for info in addr_infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                resolved_raw = str(sockaddr[0]).split("%", 1)[0]
+                try:
+                    resolved_ip = ipaddress.ip_address(resolved_raw)
+                except ValueError:
+                    continue
+                if _is_disallowed_ip(resolved_ip):
+                    raise ValueError("目标域名解析到内网或受限 IP 地址，已拒绝访问")
+
+    return cleaned
+
+
+def sanitize_filename(value: str | None, fallback: str = "document") -> str:
+    if not value:
+        return fallback
+    cleaned = str(value).replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = _CONTROL_CHARS_RE.sub("", cleaned).strip(" .")
+    if not cleaned:
+        return fallback
+    if len(cleaned) > 240:
+        path = Path(cleaned)
+        stem = path.stem
+        suffix = path.suffix
+        if stem and suffix and len(suffix) <= 16:
+            max_stem = max(1, 240 - len(suffix))
+            truncated_stem = stem[:max_stem].rstrip(" .")
+            cleaned = f"{truncated_stem}{suffix}" if truncated_stem else cleaned[:240].rstrip(" .")
+        else:
+            cleaned = cleaned[:240].rstrip(" .")
+    return cleaned or fallback
 
 
 def utcnow() -> datetime:

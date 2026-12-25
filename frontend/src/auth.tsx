@@ -1,6 +1,13 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { authApi, setCsrfToken, setUnauthorizedHandler } from './api';
 import type { SiteInfo, User } from './types';
+
+export function sanitizeRedirect(raw?: unknown): string {
+  if (typeof raw === 'string' && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/login')) {
+    return raw;
+  }
+  return '/app';
+}
 
 interface AuthContextValue {
   user: User | null;
@@ -10,6 +17,7 @@ interface AuthContextValue {
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, name: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  clearLocalAuth: () => void;
   refreshMe: () => Promise<void>;
   refreshSite: () => Promise<void>;
 }
@@ -22,60 +30,60 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [site, setSite] = useState<SiteInfo | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const applyAuth = (nextUser: User, token: string) => {
+  const applyAuth = useCallback((nextUser: User, token: string) => {
     setUser(nextUser);
     setLocalCsrf(token);
     setCsrfToken(token);
-  };
+  }, []);
 
-  const refreshSite = async () => {
+  const clearLocalAuth = useCallback(() => {
+    setUser(null);
+    setLocalCsrf('');
+    setCsrfToken('');
+  }, []);
+
+  const refreshSite = useCallback(async () => {
     try { setSite(await authApi.site()); } catch { /* public metadata failure is non-fatal */ }
-  };
+  }, []);
 
-  const refreshMe = async () => {
+  const refreshMe = useCallback(async () => {
     try {
       const data = await authApi.me();
       applyAuth(data.user, data.csrfToken);
     } catch {
-      setUser(null);
-      setLocalCsrf('');
-      setCsrfToken('');
+      clearLocalAuth();
     }
-  };
+  }, [applyAuth, clearLocalAuth]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      setUser(null);
-      setLocalCsrf('');
-      setCsrfToken('');
+      clearLocalAuth();
     });
     (async () => {
       await Promise.all([refreshSite(), refreshMe()]);
       setLoading(false);
     })();
     return () => setUnauthorizedHandler(null);
-  }, []);
+  }, [clearLocalAuth, refreshMe, refreshSite]);
 
-  const login = async (email: string, password: string) => {
+  const login = useCallback(async (email: string, password: string) => {
     const data = await authApi.login(email, password);
     applyAuth(data.user, data.csrfToken);
-  };
+  }, [applyAuth]);
 
-  const register = async (email: string, name: string, password: string) => {
+  const register = useCallback(async (email: string, name: string, password: string) => {
     const data = await authApi.register(email, name, password);
     applyAuth(data.user, data.csrfToken);
-  };
+  }, [applyAuth]);
 
-  const logout = async () => {
+  const logout = useCallback(async () => {
     try { await authApi.logout(); } catch { /* clear local state regardless */ }
-    setUser(null);
-    setLocalCsrf('');
-    setCsrfToken('');
-  };
+    clearLocalAuth();
+  }, [clearLocalAuth]);
 
   const value = useMemo<AuthContextValue>(() => ({
-    user, csrfToken, site, loading, login, register, logout, refreshMe, refreshSite,
-  }), [user, csrfToken, site, loading]);
+    user, csrfToken, site, loading, login, register, logout, clearLocalAuth, refreshMe, refreshSite,
+  }), [user, csrfToken, site, loading, login, register, logout, clearLocalAuth, refreshMe, refreshSite]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

@@ -38,6 +38,7 @@ from ..security import (
     local_timezone,
     mask_api_key_encrypted,
     validate_email,
+    validate_outbound_url,
     validate_password,
 )
 from ..serializers import job_public, user_public
@@ -49,13 +50,10 @@ _STORAGE_CACHE_TTL = 30.0
 
 
 def _validate_http_url(url: str) -> str:
-    cleaned = url.strip().rstrip("/")
-    if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise HTTPException(status_code=400, detail="接口地址必须是有效的 http / https URL")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="接口地址必须是有效的 http / https URL")
-    return cleaned
+    try:
+        return validate_outbound_url(url, allow_private=get_settings().allow_private_provider_hosts).rstrip("/")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 def _audit(db: Session, ctx: AuthContext, request: Request, action: str, target_type: str, target_id: str, detail: dict[str, Any] | None = None) -> None:
@@ -159,7 +157,12 @@ async def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depe
     new_users_7d = db.scalar(select(func.count(User.id)).where(User.created_at >= seven_days_ago)) or 0
     stats = _job_stats(db)
 
-    pages = int(db.scalar(select(func.coalesce(func.sum(RecognitionJob.page_count), 0))) or 0)
+    pages = int(
+        db.scalar(
+            select(func.coalesce(func.sum(RecognitionJob.page_count), 0)).where(RecognitionJob.status == "succeeded")
+        )
+        or 0
+    )
     avg_duration = db.scalar(
         select(func.avg(RecognitionJob.duration_ms)).where(RecognitionJob.duration_ms.is_not(None), RecognitionJob.duration_ms > 0)
     )
@@ -170,10 +173,12 @@ async def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depe
             RecognitionJob.provider,
             func.count(RecognitionJob.id),
             func.coalesce(func.sum(case((RecognitionJob.status == "succeeded", 1), else_=0)), 0),
+            func.coalesce(func.sum(case((RecognitionJob.status == "failed", 1), else_=0)), 0),
         ).group_by(RecognitionJob.provider)
     ).all()
-    provider_total = {str(p): int(total) for p, total, _ in provider_rows}
-    provider_success = {str(p): int(succ) for p, _, succ in provider_rows}
+    provider_total = {str(p): int(total) for p, total, _, _ in provider_rows}
+    provider_success = {str(p): int(succ) for p, _, succ, _ in provider_rows}
+    provider_failed = {str(p): int(fail) for p, _, _, fail in provider_rows}
 
     breakdown_rows = db.execute(
         select(
@@ -210,16 +215,19 @@ async def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depe
                 timeline_map[day]["failed"] += 1
 
     provider_names = {"mineru": "MinerU", "paddle": "PaddleOCR", "local": "文档工具箱"}
-    provider_summary = [
-        {
+    provider_summary = []
+    for provider in ("mineru", "paddle", "local"):
+        succ = provider_success.get(provider, 0)
+        fail = provider_failed.get(provider, 0)
+        completed = succ + fail
+        provider_summary.append({
             "provider": provider,
             "name": provider_names.get(provider, PROVIDER_CATALOG.get(provider, {}).get("name", provider)),
             "total": provider_total.get(provider, 0),
-            "succeeded": provider_success.get(provider, 0),
-            "successRate": round(provider_success.get(provider, 0) * 100 / provider_total[provider], 1) if provider_total.get(provider, 0) else 0,
-        }
-        for provider in ("mineru", "paddle", "local")
-    ]
+            "succeeded": succ,
+            "failed": fail,
+            "successRate": round(succ * 100 / completed, 1) if completed else 0,
+        })
     recent_jobs = db.scalars(
         select(RecognitionJob).options(selectinload(RecognitionJob.user)).order_by(RecognitionJob.created_at.desc()).limit(8)
     ).all()
@@ -347,7 +355,7 @@ def update_user_status(
             raise HTTPException(status_code=400, detail="角色只能是普通用户或管理员")
         if user.id == ctx.user.id and next_role != "admin":
             raise HTTPException(status_code=400, detail="不能撤销当前管理员账户的管理员权限")
-        if user.role == "admin" and next_role != "admin":
+        if user.role == "admin" and user.is_active and next_role != "admin":
             active_admins = db.scalar(select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))) or 0
             if active_admins <= 1:
                 raise HTTPException(status_code=400, detail="不能撤销唯一管理员的权限")
@@ -357,7 +365,7 @@ def update_user_status(
     if payload.is_active is not None:
         if user.id == ctx.user.id and not payload.is_active:
             raise HTTPException(status_code=400, detail="不能停用当前管理员账户")
-        if user.role == "admin" and not payload.is_active:
+        if user.role == "admin" and user.is_active and not payload.is_active:
             active_admins = db.scalar(select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))) or 0
             if active_admins <= 1:
                 raise HTTPException(status_code=400, detail="不能停用唯一的管理员账户")
@@ -415,7 +423,7 @@ def list_all_jobs(
         filters.append(RecognitionJob.provider == provider)
     if query.strip():
         term = f"%{query.strip()}%"
-        filters.append(or_(RecognitionJob.original_filename.ilike(term), RecognitionJob.model.ilike(term), RecognitionJob.id.ilike(term), User.email.ilike(term)))
+        filters.append(or_(RecognitionJob.original_filename.ilike(term), RecognitionJob.model.ilike(term), RecognitionJob.id.ilike(term), User.email.ilike(term), User.name.ilike(term)))
     base = select(RecognitionJob).options(selectinload(RecognitionJob.user)).join(User, User.id == RecognitionJob.user_id).where(*filters)
     count_query = select(func.count(RecognitionJob.id)).join(User, User.id == RecognitionJob.user_id).where(*filters)
     total = db.scalar(count_query) or 0
@@ -500,7 +508,14 @@ async def test_provider(
     if not config:
         raise HTTPException(status_code=404, detail="供应商配置不存在")
     base_url = _validate_http_url(payload.base_url or config.base_url)
-    token = (payload.api_key or "").strip()
+    saved_parsed = urlparse(config.base_url)
+    target_parsed = urlparse(base_url)
+    saved_origin = (saved_parsed.scheme, saved_parsed.hostname, saved_parsed.port)
+    target_origin = (target_parsed.scheme, target_parsed.hostname, target_parsed.port)
+    raw_api_key = (payload.api_key or "").strip()
+    if (payload.base_url or "").strip() and target_origin != saved_origin and not raw_api_key:
+        raise HTTPException(status_code=400, detail="测试新接口地址时请同时填写 API Key，系统不会向未保存地址发送已有密钥")
+    token = raw_api_key
     if not token and config.api_key_encrypted:
         try:
             token = decrypt_secret(config.api_key_encrypted)
@@ -508,8 +523,18 @@ async def test_provider(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not token:
         raise HTTPException(status_code=400, detail="请先填写 API Key，或保存已有密钥后再测试")
+    _audit(
+        db,
+        ctx,
+        request,
+        "admin.provider.test",
+        "provider",
+        provider,
+        {"baseUrl": base_url, "usingSavedKey": not bool(raw_api_key)},
+    )
+    db.commit()
     try:
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=False, trust_env=False) as client:
             if provider == "mineru":
                 response = await client.get(
                     f"{base_url}/api/v4/extract/task/00000000-0000-0000-0000-000000000000",
@@ -525,6 +550,8 @@ async def test_provider(
     content_type = response.headers.get("content-type", "")
     if response.status_code in {401, 403}:
         return {"ok": False, "message": "鉴权失败：API Key 无效、已过期或没有权限"}
+    if 300 <= response.status_code < 400:
+        return {"ok": False, "message": f"接口地址发生重定向（HTTP {response.status_code}），请填写最终的接口地址"}
     if "json" not in content_type.lower():
         return {"ok": False, "message": f"接口可达（HTTP {response.status_code}），但返回内容不是预期的 API JSON"}
     if response.status_code >= 500:

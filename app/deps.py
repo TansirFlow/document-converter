@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import ipaddress
 
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -18,9 +19,56 @@ class AuthContext:
     session: AuthSession
 
 
+_TRUSTED_LOCAL_NETWORKS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_trusted_proxy(ip_str: str) -> bool:
+    candidate = ip_str.strip()
+    if not candidate:
+        return False
+    settings = get_settings()
+    if candidate in settings.trusted_proxy_ips:
+        return True
+    try:
+        ip = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    for entry in settings.trusted_proxy_ips:
+        if "/" in entry:
+            try:
+                if ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            except ValueError:
+                continue
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in _TRUSTED_LOCAL_NETWORKS)
+
+
 def client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-real-ip") or request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-    return (forwarded or (request.client.host if request.client else "unknown"))[:80]
+    peer = (request.client.host if request.client and request.client.host else "").strip()
+    if not _is_trusted_proxy(peer):
+        return (peer or "unknown")[:80]
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop):
+                return hop[:80]
+
+    real_ip = (request.headers.get("x-real-ip") or "").strip()
+    if real_ip:
+        return real_ip[:80]
+
+    return (peer or "unknown")[:80]
 
 
 def get_auth_context(request: Request, db: Session = Depends(get_db)) -> AuthContext:

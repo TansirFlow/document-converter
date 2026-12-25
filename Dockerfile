@@ -13,6 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONPATH=/app \
     DATA_DIR=/data \
+    TMPDIR=/data/tmp \
     FRONTEND_DIST=/app/frontend/dist
 
 WORKDIR /app
@@ -23,12 +24,12 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY --from=frontend-builder /build/frontend/dist ./frontend/dist
-RUN mkdir -p /data && chown -R docflow:docflow /app /data
+RUN mkdir -p /data/tmp && chown -R docflow:docflow /data
 USER docflow
 
 EXPOSE 8000
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+  CMD python -c "import sys, urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3); code = resp.getcode(); resp.close(); sys.exit(0 if code == 200 else 1)"
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips=*", "--no-server-header", "--timeout-graceful-shutdown", "30"]

@@ -26,7 +26,7 @@ def _remove_job_files(job_ids: list[str]) -> None:
         for job_id in job_ids:
             target = (root / job_id).resolve()
             if target.is_relative_to(root_resolved) and target.exists() and target.is_dir():
-                shutil.rmtree(target)
+                shutil.rmtree(target, ignore_errors=True)
 
 
 @router.get("/overview")
@@ -40,14 +40,17 @@ def overview(ctx: AuthContext = Depends(get_auth_context), db: Session = Depends
     ).all()
     total_jobs = sum(counts.values())
     succeeded = counts.get("succeeded", 0)
+    failed = counts.get("failed", 0)
+    completed = succeeded + failed
+    success_rate = round(succeeded * 100 / completed, 1) if completed else 0
     return {
         "user": user_public(ctx.user),
         "stats": {
             "totalJobs": total_jobs,
             "succeeded": succeeded,
-            "failed": counts.get("failed", 0),
+            "failed": failed,
             "active": counts.get("queued", 0) + counts.get("submitting", 0) + counts.get("processing", 0),
-            "successRate": round(succeeded * 100 / total_jobs, 1) if total_jobs else 0,
+            "successRate": success_rate,
         },
         "recentJobs": [job_public(job) for job in recent],
     }
@@ -182,6 +185,14 @@ def delete_account(
         admin_count = db.scalar(select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))) or 0
         if admin_count <= 1:
             raise HTTPException(status_code=400, detail="不能删除唯一的管理员账号")
+    active_jobs = db.scalar(
+        select(func.count(RecognitionJob.id)).where(
+            RecognitionJob.user_id == ctx.user.id,
+            RecognitionJob.status.in_(["queued", "submitting", "processing"]),
+        )
+    ) or 0
+    if active_jobs > 0:
+        raise HTTPException(status_code=409, detail="当前仍有正在进行的任务，请先取消或等待完成后再删除账户")
     job_ids = list(db.scalars(select(RecognitionJob.id).where(RecognitionJob.user_id == ctx.user.id)).all())
     user_id = ctx.user.id
     db.delete(ctx.user)

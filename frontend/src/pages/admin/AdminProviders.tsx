@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, KeyRound, PlugZap, RefreshCw, Save, ShieldCheck, TriangleAlert } from 'lucide-react';
 import { adminApi } from '../../api';
 import ProviderQuotaPanel from '../../components/ProviderQuotaPanel';
@@ -51,37 +51,93 @@ export default function AdminProvidersPage() {
 }
 
 function ProviderEditor({ initial, onSaved }: { initial: ProviderAdmin; onSaved?: () => void }) {
+  const initialQuota = initial.provider === 'paddle' ? String(initial.manualDailyQuotaPages ?? 20000) : '';
   const [enabled, setEnabled] = useState(initial.enabled);
   const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
-  const [manualDailyQuota, setManualDailyQuota] = useState(initial.provider === 'paddle' ? String(initial.manualDailyQuotaPages ?? 20000) : '');
+  const [manualDailyQuota, setManualDailyQuota] = useState(initialQuota);
   const [clearKey, setClearKey] = useState(false);
   const [disabled, setDisabled] = useState<string[]>(initial.disabledModels);
   const [maskedKey, setMaskedKey] = useState(initial.maskedKey);
   const [hasKey, setHasKey] = useState(initial.hasKey);
+  const [saved, setSaved] = useState({
+    enabled: initial.enabled,
+    baseUrl: initial.baseUrl,
+    disabledModels: [...initial.disabledModels].sort(),
+    manualDailyQuota: initialQuota,
+  });
   const [busy, setBusy] = useState('');
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const dirty = useMemo(() => {
+    if (enabled !== saved.enabled) return true;
+    if (baseUrl !== saved.baseUrl) return true;
+    if (apiKey.trim() !== '') return true;
+    if (clearKey) return true;
+    if (initial.provider === 'paddle' && manualDailyQuota !== saved.manualDailyQuota) return true;
+    const sortedCurrent = [...disabled].sort();
+    if (sortedCurrent.length !== saved.disabledModels.length) return true;
+    return sortedCurrent.some((key, index) => key !== saved.disabledModels[index]);
+  }, [enabled, baseUrl, apiKey, clearKey, manualDailyQuota, disabled, saved, initial.provider]);
+
   const toggleModel = (key: string) => setDisabled((prev) => prev.includes(key) ? prev.filter((x) => x !== key) : [...prev, key]);
   const save = async () => {
-    setBusy('save'); setFeedback(null);
+    setFeedback(null);
+    const trimmedBaseUrl = baseUrl.trim();
+    if (trimmedBaseUrl.length < 4) {
+      setFeedback({ ok: false, text: '请输入有效的 API Base URL（至少 4 个字符）' });
+      return;
+    }
+    const manualQuota = Number(manualDailyQuota);
+    if (initial.provider === 'paddle' && (!Number.isInteger(manualQuota) || manualQuota < 1 || manualQuota > 10_000_000)) {
+      setFeedback({ ok: false, text: '请输入 1 到 10,000,000 之间的整数每日额度' });
+      return;
+    }
+    setBusy('save');
     try {
-      const manualQuota = Number(manualDailyQuota);
-      if (initial.provider === 'paddle' && (!Number.isFinite(manualQuota) || manualQuota < 1)) {
-        setFeedback({ ok: false, text: '请输入有效的每日额度（至少 1 页）' }); return;
-      }
-      const res = await adminApi.updateProvider(initial.provider, { enabled, baseUrl, apiKey: apiKey.trim() || undefined, clearApiKey: clearKey, disabledModels: disabled, manualDailyQuotaPages: initial.provider === 'paddle' ? manualQuota : undefined });
-      if (initial.provider === 'paddle') setManualDailyQuota(res.provider.manualDailyQuotaPages != null ? String(res.provider.manualDailyQuotaPages) : String(manualQuota));
-      setMaskedKey(res.provider.maskedKey); setHasKey(res.provider.hasKey); setApiKey(''); setClearKey(false);
+      const res = await adminApi.updateProvider(initial.provider, {
+        enabled,
+        baseUrl: trimmedBaseUrl,
+        apiKey: apiKey.trim() || undefined,
+        clearApiKey: clearKey,
+        disabledModels: disabled,
+        manualDailyQuotaPages: initial.provider === 'paddle' ? manualQuota : undefined,
+      });
+      const nextEnabled = res.provider.enabled;
+      const nextBaseUrl = res.provider.baseUrl;
+      const nextDisabled = res.provider.disabledModels || [];
+      const nextQuota = initial.provider === 'paddle'
+        ? (res.provider.manualDailyQuotaPages != null ? String(res.provider.manualDailyQuotaPages) : String(manualQuota))
+        : '';
+      setEnabled(nextEnabled);
+      setBaseUrl(nextBaseUrl);
+      setDisabled(nextDisabled);
+      if (initial.provider === 'paddle') setManualDailyQuota(nextQuota);
+      setMaskedKey(res.provider.maskedKey);
+      setHasKey(res.provider.hasKey);
+      setApiKey('');
+      setClearKey(false);
+      setSaved({
+        enabled: nextEnabled,
+        baseUrl: nextBaseUrl,
+        disabledModels: [...nextDisabled].sort(),
+        manualDailyQuota: nextQuota,
+      });
       setFeedback({ ok: true, text: '配置已保存并立即生效' });
       onSaved?.();
     } catch (err) { setFeedback({ ok: false, text: err instanceof Error ? err.message : '保存失败' }); } finally { setBusy(''); }
   };
   const test = async () => {
-    setBusy('test'); setFeedback(null);
+    setFeedback(null);
+    const trimmedBaseUrl = baseUrl.trim();
+    if (trimmedBaseUrl.length < 4) {
+      setFeedback({ ok: false, text: '请输入有效的 API Base URL（至少 4 个字符）' });
+      return;
+    }
+    setBusy('test');
     try {
-      const res = await adminApi.testProvider(initial.provider, baseUrl, apiKey.trim() || undefined);
+      const res = await adminApi.testProvider(initial.provider, trimmedBaseUrl, apiKey.trim() || undefined);
       setFeedback({ ok: res.ok, text: res.message });
     } catch (err) { setFeedback({ ok: false, text: err instanceof Error ? err.message : '测试失败' }); } finally { setBusy(''); }
   };
@@ -89,7 +145,7 @@ function ProviderEditor({ initial, onSaved }: { initial: ProviderAdmin; onSaved?
   return (
     <section className="panel provider-editor">
       <div className="provider-editor__head">
-        <div className="provider-editor__identity"><ProviderMark provider={initial.provider} /><div><div className="eyebrow">{initial.eyebrow}</div><h2>{initial.name}</h2><p>{initial.description}</p></div></div>
+        <div className="provider-editor__identity"><ProviderMark provider={initial.provider} /><div><div className="eyebrow">{initial.eyebrow}</div><h2>{initial.name} {dirty && <span className="unsaved-pill">有未保存的更改</span>}</h2><p>{initial.description}</p></div></div>
         <label className="status-switch"><span>{enabled ? '供应商已启用' : '供应商已停用'}</span><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /><i /></label>
       </div>
       <div className="provider-editor__body">
@@ -101,7 +157,21 @@ function ProviderEditor({ initial, onSaved }: { initial: ProviderAdmin; onSaved?
         <div className="provider-actions"><button type="button" className="button button--secondary" onClick={test} disabled={busy !== '' || clearKey}><PlugZap size={16} />{busy === 'test' ? '测试中…' : '测试连接与鉴权'}</button><button type="button" className="button button--primary" onClick={save} disabled={busy !== ''}><Save size={16} />{busy === 'save' ? '保存中…' : '保存配置'}</button></div>
       </div>
       {feedback && <div className={`provider-feedback ${feedback.ok ? 'ok' : 'error'}`}>{feedback.ok ? <CheckCircle2 size={17} /> : <TriangleAlert size={17} />}{feedback.text}</div>}
-      <div className="provider-models"><div className="provider-models__title"><h3>可用模型开关</h3><p>关闭后，用户端将无法选择该模型，但不会删除历史任务。</p></div><div className="model-toggles">{initial.models.map((m) => { const active = !disabled.includes(m.key); return <button type="button" key={m.key} className={`model-toggle ${active ? 'on' : 'off'}`} onClick={() => toggleModel(m.key)}><div><strong>{m.modelName}</strong><small>{m.featureName}{m.requiresToken ? ' · 需要 Token' : ' · 无需 Token'}</small></div><span><i /></span></button>; })}</div></div>
+      <div className="provider-models">
+        <div className="provider-models__title">
+          <h3>可用模型开关</h3>
+          <p>关闭后，用户端将无法选择该模型，但不会删除历史任务。</p>
+        </div>
+        <div className="model-toggles">{initial.models.map((m) => { const active = !disabled.includes(m.key); return <button type="button" key={m.key} className={`model-toggle ${active ? 'on' : 'off'}`} onClick={() => toggleModel(m.key)}><div><strong>{m.modelName}</strong><small>{m.featureName}{m.requiresToken ? ' · 需要 Token' : ' · 无需 Token'}</small></div><span><i /></span></button>; })}</div>
+        {dirty && (
+          <div className="provider-actions" style={{ marginTop: 16, justifyContent: 'flex-end', alignItems: 'center' }}>
+            <span className="unsaved-pill">有未保存的更改</span>
+            <button type="button" className="button button--primary" onClick={save} disabled={busy !== ''}>
+              <Save size={16} />{busy === 'save' ? '保存中…' : '保存配置'}
+            </button>
+          </div>
+        )}
+      </div>
     </section>
   );
 }

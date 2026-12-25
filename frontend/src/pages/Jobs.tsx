@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { AlertCircle, ArrowRight, ChevronLeft, ChevronRight, FileSearch, Plus, RefreshCw, RotateCcw, Search, Trash2, XCircle } from 'lucide-react';
 import { jobsApi } from '../api';
@@ -16,22 +16,27 @@ export default function JobsPage() {
   const [searchInput, setSearchInput] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
   const [busyId, setBusyId] = useState('');
+  const reqIdRef = useRef(0);
 
   const load = useCallback(async (quiet = false) => {
+    const reqId = ++reqIdRef.current;
     if (!quiet) {
       setLoading(true);
       setError('');
     }
     try {
       const res = await jobsApi.list({ page, page_size: 10, status, provider, query });
+      if (reqId !== reqIdRef.current) return;
       setItems(res.items);
       setTotal(res.total);
       if (!quiet) setError('');
     } catch (err) {
+      if (reqId !== reqIdRef.current) return;
       if (!quiet) setError(err instanceof Error ? err.message : '无法读取任务记录');
     } finally {
-      if (!quiet) setLoading(false);
+      if (!quiet && reqId === reqIdRef.current) setLoading(false);
     }
   }, [page, status, provider, query]);
 
@@ -42,32 +47,24 @@ export default function JobsPage() {
   const hasActive = items.some((j) => j.isActive);
   useEffect(() => {
     if (!hasActive) return;
-    let cancelled = false;
     const timer = window.setInterval(() => {
       if (document.hidden) return;
-      jobsApi.list({ page, page_size: 10, status, provider, query })
-        .then((res) => {
-          if (cancelled) return;
-          setItems(res.items);
-          setTotal(res.total);
-        })
-        .catch(() => undefined);
+      void load(true);
     }, 3500);
     return () => {
-      cancelled = true;
       window.clearInterval(timer);
     };
-  }, [hasActive, page, status, provider, query]);
+  }, [hasActive, load]);
 
   const handleCancel = async (job: Job) => {
     if (!window.confirm('确认取消这个任务吗？')) return;
     setBusyId(job.id);
-    setError('');
+    setActionError('');
     try {
       const res = await jobsApi.cancel(job.id);
       setItems((prev) => prev.map((item) => (item.id === job.id ? res.job : item)));
     } catch (err) {
-      setError(err instanceof Error ? err.message : '取消任务失败');
+      setActionError(err instanceof Error ? err.message : '取消任务失败');
     } finally {
       setBusyId('');
     }
@@ -75,12 +72,12 @@ export default function JobsPage() {
 
   const handleRetry = async (job: Job) => {
     setBusyId(job.id);
-    setError('');
+    setActionError('');
     try {
       const res = await jobsApi.retry(job.id);
       navigate(`/app/jobs/${res.job.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '重新提交失败');
+      setActionError(err instanceof Error ? err.message : '重新提交失败');
     } finally {
       setBusyId('');
     }
@@ -89,7 +86,7 @@ export default function JobsPage() {
   const handleDelete = async (job: Job) => {
     if (!window.confirm('删除后将同时移除原始文件与识别结果，且无法恢复。确认继续？')) return;
     setBusyId(job.id);
-    setError('');
+    setActionError('');
     try {
       await jobsApi.remove(job.id);
       if (items.length <= 1 && page > 1) {
@@ -98,13 +95,22 @@ export default function JobsPage() {
         await load(true);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '删除记录失败');
+      setActionError(err instanceof Error ? err.message : '删除记录失败');
     } finally {
       setBusyId('');
     }
   };
 
+  const clearFilters = () => {
+    setSearchInput('');
+    setQuery('');
+    setStatus('');
+    setProvider('');
+    setPage(1);
+  };
+
   const pages = Math.max(1, Math.ceil(total / 10));
+  const hasFilters = Boolean(query || status || provider);
 
   return (
     <div className="page-stack">
@@ -112,9 +118,16 @@ export default function JobsPage() {
       <div className="filter-bar panel">
         <form className="search-box" onSubmit={(e) => { e.preventDefault(); setPage(1); setQuery(searchInput.trim()); }}><Search size={17} /><input value={searchInput} onChange={(e) => setSearchInput(e.target.value)} placeholder="搜索文件名、模型或任务 ID" /><button type="submit">搜索</button></form>
         <select value={provider} onChange={(e) => { setProvider(e.target.value); setPage(1); }}><option value="">全部供应商</option><option value="mineru">MinerU</option><option value="paddle">PaddleOCR</option><option value="local">文档工具箱</option></select>
-        <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}><option value="">全部状态</option><option value="queued">排队中</option><option value="processing">识别中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select>
-        <button className="icon-button" type="button" onClick={() => void load()} title="刷新"><RefreshCw size={17} /></button>
+        <select value={status} onChange={(e) => { setStatus(e.target.value); setPage(1); }}><option value="">全部状态</option><option value="queued">排队中</option><option value="submitting">提交中</option><option value="processing">识别中</option><option value="succeeded">已完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select>
+        <button className="icon-button" type="button" onClick={() => { setActionError(''); void load(); }} title="刷新" aria-label="刷新任务列表"><RefreshCw size={17} /></button>
       </div>
+
+      {actionError && (
+        <div className="form-error form-error--box" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+          <span>{actionError}</span>
+          <button type="button" className="button button--subtle button--small" onClick={() => setActionError('')}>关闭</button>
+        </div>
+      )}
 
       {error && (
         <div className="panel" style={{ padding: 16 }}>
@@ -132,7 +145,18 @@ export default function JobsPage() {
       )}
 
       {loading ? <PageLoading label="正在读取任务记录" /> : error && items.length === 0 ? null : items.length === 0 ? (
-        <div className="panel"><EmptyState icon={<FileSearch size={27} />} title="暂无匹配的任务" description={query || status || provider ? '试试调整筛选条件。' : '创建第一个识别任务，结果会保存在这里。'} action={<Link to="/app/new" className="button button--primary">新建识别任务</Link>} /></div>
+        <div className="panel">
+          <EmptyState
+            icon={<FileSearch size={27} />}
+            title="暂无匹配的任务"
+            description={hasFilters ? '试试调整筛选条件。' : '创建第一个识别任务，结果会保存在这里。'}
+            action={hasFilters ? (
+              <button type="button" className="button button--subtle" onClick={clearFilters}>清除筛选</button>
+            ) : (
+              <Link to="/app/new" className="button button--primary">新建识别任务</Link>
+            )}
+          />
+        </div>
       ) : (
         <>
           <div className="panel panel--flush table-wrap">
@@ -172,7 +196,7 @@ export default function JobsPage() {
               </tbody>
             </table>
           </div>
-          <div className="pagination"><span>共 {total} 条记录 · 第 {page} / {pages} 页</span><div><button disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={17} />上一页</button><button disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页<ChevronRight size={17} /></button></div></div>
+          <div className="pagination"><span>共 {total} 条记录 · 第 {page} / {pages} 页</span><div><button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={17} />上一页</button><button type="button" disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页<ChevronRight size={17} /></button></div></div>
         </>
       )}
     </div>

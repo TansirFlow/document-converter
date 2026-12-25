@@ -156,7 +156,7 @@ export default function DashboardPage() {
                     <td><span className="engine-cell"><ProviderMark provider={job.provider} size="sm" />{featureLabel(job.provider, job.feature)}</span></td>
                     <td><StatusBadge status={job.status} /></td>
                     <td className="muted-cell">{formatDate(job.createdAt)}</td>
-                    <td><Link to={`/app/jobs/${job.id}`} className="row-arrow"><ArrowRight size={16} /></Link></td>
+                    <td><Link to={`/app/jobs/${job.id}`} className="row-arrow" aria-label="查看任务详情"><ArrowRight size={16} /></Link></td>
                   </tr>
                 ))}
               </tbody>

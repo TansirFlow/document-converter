@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from ..bootstrap import get_system_setting
@@ -28,18 +29,50 @@ from ..serializers import user_public
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 _failed_logins: dict[str, deque[float]] = defaultdict(deque)
+_failed_login_ips: dict[str, deque[float]] = defaultdict(deque)
+_register_attempts: dict[str, deque[float]] = defaultdict(deque)
+_MAX_RATE_KEYS = 4096
 
 
-def _too_many_attempts(key: str) -> bool:
-    window = time.time() - 600
-    dq = _failed_logins[key]
-    while dq and dq[0] < window:
+def _prune_bucket(store: dict[str, deque[float]], window_seconds: float) -> None:
+    if len(store) < _MAX_RATE_KEYS:
+        return
+    cutoff = time.time() - window_seconds
+    stale = [k for k, dq in store.items() if not dq or dq[-1] < cutoff]
+    for k in stale:
+        store.pop(k, None)
+    while len(store) >= _MAX_RATE_KEYS:
+        store.pop(next(iter(store)), None)
+
+
+def _too_many_in_bucket(store: dict[str, deque[float]], key: str, limit: int, window_seconds: float) -> bool:
+    dq = store.get(key)
+    if not dq:
+        return False
+    cutoff = time.time() - window_seconds
+    while dq and dq[0] < cutoff:
         dq.popleft()
-    return len(dq) >= 8
+    if not dq:
+        store.pop(key, None)
+        return False
+    return len(dq) >= limit
 
 
-def _record_failed_login(key: str) -> None:
-    _failed_logins[key].append(time.time())
+def _record_in_bucket(store: dict[str, deque[float]], key: str, window_seconds: float) -> None:
+    _prune_bucket(store, window_seconds)
+    store[key].append(time.time())
+
+
+def _too_many_attempts(key: str, ip: str) -> bool:
+    return (
+        _too_many_in_bucket(_failed_logins, key, 8, 600)
+        or _too_many_in_bucket(_failed_login_ips, ip, 30, 600)
+    )
+
+
+def _record_failed_login(key: str, ip: str) -> None:
+    _record_in_bucket(_failed_logins, key, 600)
+    _record_in_bucket(_failed_login_ips, ip, 600)
 
 
 def _set_cookie(response: Response, token: str) -> None:
@@ -96,6 +129,9 @@ def _audit(db: Session, user_id: int | None, action: str, request: Request, targ
 
 @router.post("/register")
 def register(payload: RegisterRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    ip = client_ip(request)
+    if _too_many_in_bucket(_register_attempts, ip, 10, 3600):
+        raise HTTPException(status_code=429, detail="注册请求过于频繁，请稍后再试")
     site_allow = get_system_setting(db, "allow_registration", "true").lower() == "true"
     user_count = db.scalar(select(func.count(User.id))) or 0
     if not site_allow and user_count > 0:
@@ -110,10 +146,15 @@ def register(payload: RegisterRequest, request: Request, response: Response, db:
         raise HTTPException(status_code=400, detail="请填写显示名称")
     if db.scalar(select(User.id).where(User.email == email)) is not None:
         raise HTTPException(status_code=409, detail="该邮箱已注册")
+    _record_in_bucket(_register_attempts, ip, 3600)
     role = "admin" if user_count == 0 else "user"
     user = User(email=email, name=name, password_hash=hash_password(payload.password), role=role, is_active=True, last_login_at=utcnow())
     db.add(user)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该邮箱已注册") from exc
     csrf, session = _create_session(db, user, request, response)
     _audit(db, user.id, "auth.register", request, str(user.id), {"role": role})
     db.commit()
@@ -123,12 +164,13 @@ def register(payload: RegisterRequest, request: Request, response: Response, db:
 @router.post("/login")
 def login(payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)):
     email = normalize_email(payload.email)
-    limit_key = f"{client_ip(request)}:{email}"
-    if _too_many_attempts(limit_key):
+    ip = client_ip(request)
+    limit_key = f"{ip}:{email}"
+    if _too_many_attempts(limit_key, ip):
         raise HTTPException(status_code=429, detail="登录失败次数过多，请 10 分钟后再试")
     user = db.scalar(select(User).where(User.email == email))
     if not user or not verify_password(payload.password, user.password_hash):
-        _record_failed_login(limit_key)
+        _record_failed_login(limit_key, ip)
         raise HTTPException(status_code=401, detail="邮箱或密码不正确")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="账户已被管理员停用")

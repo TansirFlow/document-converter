@@ -1,5 +1,5 @@
 import type {
-  AccountOverview, AdminOverview, Job, JobResult, PdfInspectResult, ProviderAdmin, ProviderDef, QuotaSnapshot, SiteInfo, User,
+  AccountOverview, AdminOverview, AdminSettings, AuditLogItem, Job, JobResult, PdfInspectResult, ProviderAdmin, ProviderDef, QuotaSnapshot, SiteInfo, User,
 } from './types';
 
 export class ApiError extends Error {
@@ -71,7 +71,7 @@ export const accountApi = {
 };
 
 export const catalogApi = {
-  get: () => api.get<{ providers: ProviderDef[] }>('/api/catalog'),
+  get: () => api.get<{ providers: ProviderDef[]; maxUploadMb?: number }>('/api/catalog'),
 };
 
 export const jobsApi = {
@@ -83,6 +83,8 @@ export const jobsApi = {
   create: (form: FormData) => api.post<{ job: Job }>('/api/jobs', form),
   get: (id: string) => api.get<{ job: Job }>(`/api/jobs/${id}`),
   result: (id: string) => api.get<JobResult>(`/api/jobs/${id}/result`),
+  retry: (id: string) => api.post<{ job: Job }>(`/api/jobs/${id}/retry`, {}),
+  exportWord: (id: string) => api.post<{ job: Job }>(`/api/jobs/${id}/export-word`, {}),
   cancel: (id: string) => api.post<{ job: Job }>(`/api/jobs/${id}/cancel`, {}),
   remove: (id: string) => api.delete<{ ok: boolean }>(`/api/jobs/${id}`),
 };
@@ -110,7 +112,8 @@ export const adminApi = {
     Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); });
     return api.get<{ total: number; page: number; pageSize: number; items: (User & { jobCount: number; succeededCount: number })[] }>(`/api/admin/users?${qs.toString()}`);
   },
-  updateUser: (id: number, isActive: boolean) => api.patch<{ user: User }>(`/api/admin/users/${id}`, { isActive }),
+  updateUser: (id: number, payload: { isActive?: boolean; role?: 'user' | 'admin' }) => api.patch<{ user: User }>(`/api/admin/users/${id}`, payload),
+  resetUserPassword: (id: number, newPassword: string) => api.post<{ ok: boolean; revokedSessions: number }>(`/api/admin/users/${id}/reset-password`, { newPassword }),
   jobs: (params: Record<string, string | number | undefined>) => {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== '') qs.set(k, String(v)); });
@@ -121,8 +124,8 @@ export const adminApi = {
     api.put<{ provider: ProviderAdmin }>(`/api/admin/providers/${provider}`, payload),
   testProvider: (provider: string, baseUrl?: string, apiKey?: string) =>
     api.post<{ ok: boolean; message: string }>(`/api/admin/providers/${provider}/test`, { baseUrl, apiKey }),
-  settings: () => api.get<{ settings: { siteName: string; siteTagline: string; allowRegistration: boolean; maxUploadMb: number } }>('/api/admin/settings'),
+  settings: () => api.get<{ settings: AdminSettings }>('/api/admin/settings'),
   updateSettings: (payload: { siteName: string; siteTagline: string; allowRegistration: boolean; maxUploadMb: number }) =>
-    api.put<{ settings: { siteName: string; siteTagline: string; allowRegistration: boolean; maxUploadMb: number } }>('/api/admin/settings', payload),
-  audit: (page = 1, pageSize = 30) => api.get<{ total: number; items: { id: number; actorUserId?: number; action: string; targetType: string; targetId: string; ipAddress: string; createdAt: string }[] }>(`/api/admin/audit?page=${page}&page_size=${pageSize}`),
+    api.put<{ settings: AdminSettings }>('/api/admin/settings', payload),
+  audit: (page = 1, pageSize = 30) => api.get<{ total: number; page: number; pageSize: number; items: AuditLogItem[] }>(`/api/admin/audit?page=${page}&page_size=${pageSize}`),
 };

@@ -42,7 +42,11 @@ def test_pdf_inspect_merge_split_crop_rotate_and_organize(client):
     a = make_pdf([(595.28, 841.89), (612.0, 792.0), (500.0, 700.0)])
     b = make_pdf([(300.0, 400.0), (400.0, 500.0)])
 
-    inspected = client.post("/api/pdf/inspect", files={"file": ("a.pdf", a, "application/pdf")})
+    inspected = client.post(
+        "/api/pdf/inspect",
+        files={"file": ("a.pdf", a, "application/pdf")},
+        headers=csrf_headers(csrf),
+    )
     assert inspected.status_code == 200, inspected.text
     info = inspected.json()
     assert info["pageCount"] == 3

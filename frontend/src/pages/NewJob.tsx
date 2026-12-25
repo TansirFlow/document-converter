@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft, ArrowRight, Check, ChevronDown, FileText, Gauge, Globe2, Info, Sparkles, UploadCloud, X,
@@ -11,6 +11,31 @@ import type { FeatureDef, ModelDef, ModelOption, ProviderDef } from '../types';
 
 function optionDefault(option: ModelOption) {
   return Array.isArray(option.default) ? [...option.default] : option.default;
+}
+
+function fileExt(name: string): string {
+  return name.includes('.') ? name.split('.').pop()?.toLowerCase() || '' : '';
+}
+
+function mimeToImageExt(mime: string): string {
+  const lower = mime.toLowerCase();
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/bmp') return 'bmp';
+  if (lower === 'image/gif') return 'gif';
+  if (lower === 'image/tiff' || lower === 'image/tif') return 'tif';
+  return 'png';
+}
+
+function normalizePastedImage(raw: File): File {
+  const ext = fileExt(raw.name);
+  if (raw.name && ext) return raw;
+  const fallbackExt = mimeToImageExt(raw.type);
+  const name = `pasted-image-${Date.now()}.${fallbackExt}`;
+  return new File([raw], name, {
+    type: raw.type || `image/${fallbackExt === 'jpg' ? 'jpeg' : fallbackExt}`,
+    lastModified: Date.now(),
+  });
 }
 
 export default function NewJobPage() {
@@ -51,14 +76,67 @@ export default function NewJobPage() {
     if (!feature.input_modes.includes(inputMode)) setInputMode(feature.input_modes[0] as 'upload' | 'url');
   }, [feature, modelId, inputMode]);
 
+  const fileRef = useRef<File | null>(null);
+  fileRef.current = file;
+
+  const maxBytes = (feature?.max_file_mb || 1) * 1024 * 1024;
+  const supportsImagePaste = Boolean(
+    model?.extensions.some((ext) => ext === 'png' || ext === 'jpg' || ext === 'jpeg'),
+  );
+
+  const pickFile = useCallback((next: File | null) => {
+    setError('');
+    if (!next || !model) { setFile(next); return; }
+    const ext = fileExt(next.name);
+    if (!model.extensions.includes(ext)) {
+      setError(`当前模型仅支持：${model.extensions.join('、')}`);
+      return;
+    }
+    if (next.size > maxBytes) {
+      setError(`文件超过 ${feature?.max_file_mb} MB 限制`);
+      return;
+    }
+    setFile(next);
+  }, [model, feature, maxBytes]);
+
   useEffect(() => {
-    if (!model) return;
+    if (!model || !feature) return;
     const defaults: Record<string, unknown> = {};
     model.options.forEach((opt) => { defaults[opt.key] = optionDefault(opt); });
     setOptions(defaults);
-    setFile(null);
-    setSourceUrl('');
-  }, [modelId, featureId, providerId]);
+
+    const currentFile = fileRef.current;
+    if (currentFile) {
+      const ext = fileExt(currentFile.name);
+      const limitBytes = (feature.max_file_mb || 1) * 1024 * 1024;
+      if (!model.extensions.includes(ext)) {
+        setFile(null);
+        setError(`已移除之前选择的文件「${currentFile.name}」：当前模型仅支持 ${model.extensions.join('、')}`);
+      } else if (currentFile.size > limitBytes) {
+        setFile(null);
+        setError(`已移除之前选择的文件「${currentFile.name}」：超过当前功能 ${feature.max_file_mb} MB 限制`);
+      }
+    }
+  }, [modelId, featureId, providerId, model, feature]);
+
+  useEffect(() => {
+    if (inputMode !== 'upload' || !supportsImagePaste) return;
+    const handlePaste = (event: ClipboardEvent) => {
+      const clipboardItems = Array.from(event.clipboardData?.items || []);
+      const fromItems = clipboardItems
+        .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter((item): item is File => Boolean(item));
+      const imageFiles = fromItems.length
+        ? fromItems
+        : Array.from(event.clipboardData?.files || []).filter((item) => item.type.startsWith('image/'));
+      if (!imageFiles.length) return;
+      event.preventDefault();
+      pickFile(normalizePastedImage(imageFiles[0]));
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [inputMode, supportsImagePaste, pickFile]);
 
   if (loading) return <PageLoading label="正在加载识别引擎" />;
   if (!provider) return <EmptyState title="没有可用供应商" description="请联系管理员启用供应商。" />;
@@ -68,7 +146,7 @@ export default function NewJobPage() {
   const activeOptions = (selectedModel?.options || []).filter((opt) => !opt.modes || opt.modes.includes(inputMode));
   const basicOptions = activeOptions.filter((o) => !o.advanced);
   const advancedOptions = activeOptions.filter((o) => o.advanced);
-  const maxBytes = (selectedFeature?.max_file_mb || 1) * 1024 * 1024;
+  const hasInput = inputMode === 'upload' ? Boolean(file) : Boolean(sourceUrl.trim());
 
   const selectProvider = (id: string) => {
     setProviderId(id);
@@ -80,20 +158,6 @@ export default function NewJobPage() {
     setFeatureId(id);
     setModelId('');
     setError('');
-  };
-  const pickFile = (next: File | null) => {
-    setError('');
-    if (!next || !selectedModel) { setFile(next); return; }
-    const ext = next.name.split('.').pop()?.toLowerCase() || '';
-    if (!selectedModel.extensions.includes(ext)) {
-      setError(`当前模型仅支持：${selectedModel.extensions.join('、')}`);
-      return;
-    }
-    if (next.size > maxBytes) {
-      setError(`文件超过 ${selectedFeature?.max_file_mb} MB 限制`);
-      return;
-    }
-    setFile(next);
   };
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -141,7 +205,7 @@ export default function NewJobPage() {
       </div>
 
       <div className="workflow-steps">
-        <span className="done"><i>1</i> 供应商</span><b /><span className={featureId ? 'done' : 'active'}><i>2</i> 识别类型</span><b /><span className={selectedModel?.available ? 'done' : 'active'}><i>3</i> 模型与参数</span><b /><span><i>4</i> 提交解析</span>
+        <span className="done"><i>1</i> 供应商</span><b /><span className={featureId ? 'done' : 'active'}><i>2</i> 识别类型</span><b /><span className={selectedModel?.available ? 'done' : 'active'}><i>3</i> 模型与参数</span><b /><span className={hasInput ? 'done' : selectedModel?.available ? 'active' : ''}><i>4</i> 提交解析</span>
       </div>
 
       <div className="workspace-grid">
@@ -181,7 +245,7 @@ export default function NewJobPage() {
               <div className="form-card__title"><span>03</span><div><h2>选择模型与引擎</h2><p>同一识别功能下可以选择不同模型版本。</p></div></div>
               <div className="model-choice-grid">
                 {selectedFeature.models.map((item) => (
-                  <button type="button" disabled={!item.available} key={item.id} className={`model-choice ${modelId === item.id ? 'selected' : ''} ${!item.available ? 'unavailable' : ''}`} onClick={() => setModelId(item.id)} title={item.unavailableReason || ''}>
+                  <button type="button" disabled={!item.available} key={item.id} className={`model-choice ${modelId === item.id ? 'selected' : ''} ${!item.available ? 'unavailable' : ''}`} onClick={() => { setModelId(item.id); setError(''); }} title={item.unavailableReason || ''}>
                     <div className="model-choice__head"><strong>{item.name}</strong>{item.tag && <em>{item.tag}</em>}{modelId === item.id && <span className="model-radio"><i /></span>}</div>
                     <p>{item.description}</p>
                     {!item.available && <small className="model-reason">{item.unavailableReason}</small>}
@@ -203,14 +267,15 @@ export default function NewJobPage() {
                   <div className="selected-file">
                     <div className="selected-file__icon"><FileText size={24} /></div>
                     <div><strong>{file.name}</strong><span>{formatBytes(file.size)} · {(file.name.split('.').pop() || '').toUpperCase()}</span></div>
-                    <button type="button" className="icon-button" onClick={() => pickFile(null)}><X size={18} /></button>
+                    <button type="button" className="icon-button" aria-label="移除文件" onClick={() => pickFile(null)}><X size={18} /></button>
                   </div>
                 ) : (
                   <div className={`dropzone ${dragging ? 'dragging' : ''}`} onClick={() => fileInputRef.current?.click()} onDragOver={(e) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={onDrop}>
-                    <input ref={fileInputRef} type="file" hidden accept={selectedModel.extensions.map((x) => `.${x}`).join(',')} onChange={(e) => pickFile(e.target.files?.[0] || null)} />
+                    <input ref={fileInputRef} type="file" hidden accept={selectedModel.extensions.map((x) => `.${x}`).join(',')} onChange={(e) => { pickFile(e.target.files?.[0] || null); e.target.value = ''; }} />
                     <span className="dropzone__icon"><UploadCloud size={26} /></span>
                     <strong>拖拽文件到这里，或点击选择文件</strong>
                     <p>支持 {selectedModel.extensions.join(' / ')}，单个文件不超过 {selectedFeature.max_file_mb} MB</p>
+                    {supportsImagePaste && <span className="paste-hint">支持 Ctrl+V 直接粘贴截图</span>}
                   </div>
                 )
               ) : (

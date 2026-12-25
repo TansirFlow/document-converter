@@ -3,15 +3,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import timedelta
+import shutil
+import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import delete, select
 
 from ..config import Settings, get_settings
 from ..database import SessionLocal
-from ..models import ProviderConfig, RecognitionJob, utcnow
+from ..models import AuthSession, ProviderConfig, RecognitionJob, utcnow
 from ..security import decrypt_secret
 from .providers.base import ProviderError
 from .providers.mineru import MineruAdapter
@@ -19,6 +21,9 @@ from .providers.paddle import PaddleAdapter
 from .result_parser import ResultProcessingError, finalize_job_result
 
 logger = logging.getLogger("docflow.jobs")
+MAINTENANCE_INTERVAL_SECONDS = 900
+PREVIEW_TTL_SECONDS = 24 * 3600
+MAX_CONCURRENT_HEAVY_WORK = 6
 
 
 def _loads(value: str | None) -> dict[str, Any]:
@@ -37,11 +42,15 @@ class JobRunner:
         self._loop_task: asyncio.Task[None] | None = None
         self._in_flight: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
+        self._work_sem = asyncio.Semaphore(MAX_CONCURRENT_HEAVY_WORK)
+        self._last_maintenance = 0.0
 
     async def start(self) -> None:
         if not self.settings.job_runner_enabled:
             return
         self._recover_interrupted()
+        await asyncio.to_thread(self._run_maintenance)
+        self._last_maintenance = time.monotonic()
         self._loop_task = asyncio.create_task(self._loop(), name="docflow-job-dispatcher")
 
     async def stop(self) -> None:
@@ -71,10 +80,39 @@ class JobRunner:
         finally:
             db.close()
 
+    def _run_maintenance(self) -> None:
+        db = SessionLocal()
+        try:
+            now = utcnow()
+            result = db.execute(delete(AuthSession).where(AuthSession.expires_at <= now))
+            db.commit()
+            if result.rowcount:
+                logger.info("pruned %s expired auth sessions", result.rowcount)
+        except Exception:
+            db.rollback()
+            logger.exception("expired session cleanup failed")
+        finally:
+            db.close()
+
+        preview_root = (self.settings.temp_dir / "previews").resolve()
+        if preview_root.is_dir():
+            cutoff = datetime.now().timestamp() - PREVIEW_TTL_SECONDS
+            try:
+                for item in preview_root.iterdir():
+                    if item.is_dir() and item.stat().st_mtime < cutoff:
+                        shutil.rmtree(item, ignore_errors=True)
+            except OSError:
+                pass
+
     async def _loop(self) -> None:
         while not self._stop:
             try:
                 self._wakeup.clear()
+                now_mono = time.monotonic()
+                if now_mono - self._last_maintenance >= MAINTENANCE_INTERVAL_SECONDS:
+                    self._last_maintenance = now_mono
+                    await asyncio.to_thread(self._run_maintenance)
+
                 db = SessionLocal()
                 try:
                     ids = list(db.scalars(
@@ -102,12 +140,13 @@ class JobRunner:
                 logger.exception("job dispatcher loop failed")
                 await asyncio.sleep(2)
 
-    def _adapter(self, config: ProviderConfig) -> MineruAdapter | PaddleAdapter:
-        token = decrypt_secret(config.api_key_encrypted)
-        if config.provider == "mineru":
-            return MineruAdapter(config.base_url, token)
-        if config.provider == "paddle":
-            return PaddleAdapter(config.base_url, token)
+    @staticmethod
+    def _adapter_from_values(provider: str, base_url: str, api_key_encrypted: str | None) -> MineruAdapter | PaddleAdapter:
+        token = decrypt_secret(api_key_encrypted)
+        if provider == "mineru":
+            return MineruAdapter(base_url, token)
+        if provider == "paddle":
+            return PaddleAdapter(base_url, token)
         raise ProviderError("不支持的供应商")
 
     def _load_job(self, job_id: str) -> tuple[RecognitionJob, dict[str, Any]] | None:
@@ -120,7 +159,7 @@ class JobRunner:
         finally:
             db.close()
 
-    def _mark_failed(self, job_id: str, message: str) -> None:
+    def _mark_failed(self, job_id: str, message: str, progress_message: str = "处理失败") -> None:
         db = SessionLocal()
         try:
             job = db.get(RecognitionJob, job_id)
@@ -128,7 +167,7 @@ class JobRunner:
                 return
             job.status = "failed"
             job.error_message = message[:2000]
-            job.progress_message = "处理失败"
+            job.progress_message = progress_message
             job.completed_at = utcnow()
             if job.created_at:
                 job.duration_ms = max(0, int((job.completed_at - job.created_at).total_seconds() * 1000))
@@ -149,222 +188,272 @@ class JobRunner:
         finally:
             db.close()
 
+    def _prepare_submission(self, job_id: str) -> dict[str, Any] | None:
+        db = SessionLocal()
+        try:
+            job = db.get(RecognitionJob, job_id)
+            if not job:
+                return None
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.progress_message = "已取消"
+                job.completed_at = utcnow()
+                db.commit()
+                return None
+            if job.status in {"failed", "succeeded", "cancelled"}:
+                return None
+            if job.status == "processing" and job.provider_job_id:
+                return {"already_submitted": True}
+
+            job.status = "submitting"
+            if job.progress < 5:
+                job.progress = 5
+            job.progress_message = "正在提交到供应商"
+            db.commit()
+
+            config = db.get(ProviderConfig, job.provider)
+            if not config or not config.enabled:
+                raise ProviderError("该供应商当前已被管理员停用")
+            if job.provider == "paddle" or (job.provider == "mineru" and job.feature == "precise"):
+                if not config.api_key_encrypted:
+                    raise ProviderError("供应商尚未配置 API 凭证，请联系管理员")
+            adapter = self._adapter_from_values(config.provider, config.base_url, config.api_key_encrypted)
+            return {
+                "already_submitted": False,
+                "adapter": adapter,
+                "feature": job.feature,
+                "model": job.model,
+                "job_id": job.id,
+                "input_mode": job.input_mode,
+                "source_url": job.source_url,
+                "filename": job.original_filename,
+                "file_path": str(self.settings.data_dir / job.stored_input_path) if job.stored_input_path else None,
+                "content_type": job.content_type,
+                "options": _loads(job.options_json),
+            }
+        finally:
+            db.close()
+
+    def _record_submission(self, job_id: str, provider_job_id: str, meta: dict[str, Any]) -> bool:
+        db = SessionLocal()
+        try:
+            job = db.get(RecognitionJob, job_id)
+            if not job:
+                return False
+            job.provider_job_id = provider_job_id
+            next_meta = dict(meta)
+            next_meta["poll_failures"] = 0
+            job.provider_meta_json = json.dumps(next_meta, ensure_ascii=False)
+            job.submitted_at = utcnow()
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.progress_message = "已取消"
+                job.completed_at = utcnow()
+                db.commit()
+                return False
+            job.status = "processing"
+            job.progress = 18
+            job.progress_message = "供应商已接收，等待处理"
+            job.error_message = None
+            db.commit()
+            return True
+        finally:
+            db.close()
+
     async def _handle_job(self, job_id: str) -> None:
         try:
-            loaded = self._load_job(job_id)
-            if not loaded:
-                return
-            job, meta = loaded
-            if job.cancel_requested:
-                self._mark_cancelled(job_id)
-                return
-            if job.status == "failed" or job.status == "succeeded" or job.status == "cancelled":
-                return
-
-            db = SessionLocal()
             try:
-                job = db.get(RecognitionJob, job_id)
-                if not job or job.cancel_requested:
-                    if job:
-                        job.status = "cancelled"
-                        job.progress_message = "已取消"
-                        job.completed_at = utcnow()
-                        db.commit()
-                    return
-                if job.status == "queued" or (job.status == "processing" and not job.provider_job_id):
-                    if job.status == "queued":
-                        job.status = "submitting"
-                        job.progress = 5
-                        job.progress_message = "正在提交到供应商"
-                        db.commit()
-                    else:
-                        job.status = "submitting"
-                        job.progress_message = "正在重新提交"
-                        db.commit()
-                    config = db.get(ProviderConfig, job.provider)
-                    if not config or not config.enabled:
-                        raise ProviderError("该供应商当前已被管理员停用")
-                    if job.provider == "paddle" or (job.provider == "mineru" and job.feature == "precise"):
-                        if not config.api_key_encrypted:
-                            raise ProviderError("供应商尚未配置 API 凭证，请联系管理员")
-                    adapter = self._adapter(config)
-                    options = _loads(job.options_json)
-                    try:
-                        submission = await adapter.submit(
-                            feature=job.feature,
-                            model=job.model,
-                            job_id=job.id,
-                            input_mode=job.input_mode,
-                            source_url=job.source_url,
-                            filename=job.original_filename,
-                            file_path=str(self.settings.data_dir / job.stored_input_path) if job.stored_input_path else None,
-                            content_type=job.content_type,
-                            options=options,
-                        )
-                    except ProviderError:
-                        raise
-                    except Exception as exc:
-                        raise ProviderError("提交到供应商时发生异常，请稍后重试") from exc
-                    job.provider_job_id = submission.provider_job_id
-                    meta = dict(submission.meta)
-                    meta["poll_failures"] = 0
-                    job.provider_meta_json = json.dumps(meta, ensure_ascii=False)
-                    job.status = "processing"
-                    job.progress = 18
-                    job.progress_message = "供应商已接收，等待处理"
-                    job.submitted_at = utcnow()
-                    job.error_message = None
-                    db.commit()
+                prepared = self._prepare_submission(job_id)
             except ProviderError as exc:
-                db.rollback()
-                if exc.retryable:
-                    self._mark_failed(job_id, exc.message + "。为避免重复任务，本次未自动重试，请重新提交。")
-                else:
-                    current = db.get(RecognitionJob, job_id)
-                    if current:
-                        current.status = "failed"
-                        current.error_message = exc.message[:2000]
-                        current.progress_message = "提交失败"
-                        current.completed_at = utcnow()
-                        db.commit()
+                self._mark_failed(job_id, exc.message, "提交失败")
                 return
             except Exception:
-                db.rollback()
-                logger.exception("job submission failed: %s", job_id)
-                self._mark_failed(job_id, "提交任务时发生内部错误，请稍后重试")
+                logger.exception("job preparation failed: %s", job_id)
+                self._mark_failed(job_id, "准备任务时发生内部错误，请稍后重试", "提交失败")
                 return
-            finally:
-                db.close()
+
+            if not prepared:
+                return
+
+            if not prepared["already_submitted"]:
+                try:
+                    async with self._work_sem:
+                        submission = await prepared["adapter"].submit(
+                            feature=prepared["feature"],
+                            model=prepared["model"],
+                            job_id=prepared["job_id"],
+                            input_mode=prepared["input_mode"],
+                            source_url=prepared["source_url"],
+                            filename=prepared["filename"],
+                            file_path=prepared["file_path"],
+                            content_type=prepared["content_type"],
+                            options=prepared["options"],
+                        )
+                except ProviderError as exc:
+                    msg = exc.message + "。为避免重复任务，本次未自动重试，请重新提交。" if exc.retryable else exc.message
+                    self._mark_failed(job_id, msg, "提交失败")
+                    return
+                except Exception:
+                    logger.exception("job submission failed: %s", job_id)
+                    self._mark_failed(job_id, "提交任务时发生内部错误，请稍后重试", "提交失败")
+                    return
+
+                if not self._record_submission(job_id, submission.provider_job_id, submission.meta):
+                    return
 
             await self._poll_until_done(job_id)
         finally:
             self._in_flight.discard(job_id)
 
+    def _load_poll_context(self, job_id: str) -> tuple[RecognitionJob, dict[str, Any], MineruAdapter | PaddleAdapter] | None:
+        db = SessionLocal()
+        try:
+            job = db.get(RecognitionJob, job_id)
+            if not job:
+                return None
+            if job.cancel_requested:
+                job.status = "cancelled"
+                job.progress_message = "已取消"
+                job.completed_at = utcnow()
+                db.commit()
+                return None
+            if job.status != "processing" or not job.provider_job_id:
+                return None
+            if job.created_at and utcnow() - job.created_at > timedelta(minutes=self.settings.max_job_minutes):
+                job.status = "failed"
+                job.error_message = "任务处理超时，请缩小页码范围或稍后重试"
+                job.progress_message = "处理失败"
+                job.completed_at = utcnow()
+                job.duration_ms = max(0, int((job.completed_at - job.created_at).total_seconds() * 1000))
+                db.commit()
+                return None
+            config = db.get(ProviderConfig, job.provider)
+            if not config or not config.enabled:
+                job.status = "failed"
+                job.error_message = "供应商已被管理员停用"
+                job.progress_message = "处理失败"
+                job.completed_at = utcnow()
+                db.commit()
+                return None
+            adapter = self._adapter_from_values(config.provider, config.base_url, config.api_key_encrypted)
+            return job, _loads(job.provider_meta_json), adapter
+        finally:
+            db.close()
+
+    def _update_poll_progress(self, job_id: str, progress: int, message: str, meta: dict[str, Any]) -> None:
+        db = SessionLocal()
+        try:
+            current = db.get(RecognitionJob, job_id)
+            if not current or current.status != "processing":
+                return
+            current.progress = max(current.progress, progress)
+            current.progress_message = message[:500]
+            current.provider_meta_json = json.dumps(meta, ensure_ascii=False)
+            db.commit()
+        finally:
+            db.close()
+
+    def _mark_succeeded(self, job_id: str, summary: dict[str, Any]) -> None:
+        db = SessionLocal()
+        try:
+            current = db.get(RecognitionJob, job_id)
+            if not current or current.status in {"succeeded", "failed", "cancelled"}:
+                return
+            if current.cancel_requested:
+                current.status = "cancelled"
+                current.progress_message = "已取消"
+                current.completed_at = utcnow()
+                db.commit()
+                return
+            current.status = "succeeded"
+            current.progress = 100
+            current.progress_message = "解析完成"
+            current.error_message = None
+            current.result_summary_json = json.dumps(summary, ensure_ascii=False)
+            if summary.get("page_count"):
+                current.page_count = int(summary["page_count"])
+            current.completed_at = utcnow()
+            if current.created_at:
+                current.duration_ms = max(0, int((current.completed_at - current.created_at).total_seconds() * 1000))
+            db.commit()
+        finally:
+            db.close()
+
     async def _poll_until_done(self, job_id: str) -> None:
         poll_failures = 0
         finalize_failures = 0
         while not self._stop:
-            loaded = self._load_job(job_id)
-            if not loaded:
+            try:
+                ctx = self._load_poll_context(job_id)
+            except ProviderError as exc:
+                self._mark_failed(job_id, exc.message)
                 return
-            job, meta = loaded
-            if job.cancel_requested:
-                self._mark_cancelled(job_id)
+            except Exception:
+                logger.exception("failed to load poll context: %s", job_id)
+                self._mark_failed(job_id, "加载任务配置失败，请稍后重试")
                 return
-            if job.status != "processing" or not job.provider_job_id:
+            if not ctx:
                 return
-            if job.created_at and utcnow() - job.created_at > timedelta(minutes=self.settings.max_job_minutes):
-                self._mark_failed(job_id, "任务处理超时，请缩小页码范围或稍后重试")
+            job, meta, adapter = ctx
+
+            try:
+                result = await adapter.poll(feature=job.feature, provider_job_id=job.provider_job_id or "", meta=meta)
+            except ProviderError as exc:
+                if not exc.retryable:
+                    self._mark_failed(job_id, exc.message)
+                    return
+                poll_failures += 1
+                meta["poll_failures"] = poll_failures
+                if poll_failures >= 5:
+                    self._mark_failed(job_id, "连续查询供应商任务失败，请稍后重新提交", "查询失败")
+                    return
+                self._update_poll_progress(job_id, job.progress, f"供应商服务暂时不可用，正在重试（{poll_failures}/5）", meta)
+                await asyncio.sleep(max(3.0, self.settings.job_poll_seconds))
+                continue
+            except Exception:
+                logger.exception("unexpected provider polling failure: %s", job_id)
+                poll_failures += 1
+                if poll_failures >= 5:
+                    self._mark_failed(job_id, "查询任务状态失败，请稍后重试", "查询失败")
+                    return
+                await asyncio.sleep(max(3.0, self.settings.job_poll_seconds))
+                continue
+
+            poll_failures = 0
+            meta["poll_failures"] = 0
+            if result.state == "failed":
+                self._mark_failed(job_id, result.error or "供应商解析失败", "解析失败")
                 return
 
-            db = SessionLocal()
-            try:
-                config = db.get(ProviderConfig, job.provider)
-                if not config or not config.enabled:
-                    self._mark_failed(job_id, "供应商已被管理员停用")
-                    return
+            if result.state == "succeeded":
+                self._update_poll_progress(job_id, 96, "正在下载并整理结果", meta)
                 try:
-                    adapter = self._adapter(config)
-                    result = await adapter.poll(feature=job.feature, provider_job_id=job.provider_job_id, meta=meta)
-                except ProviderError as exc:
-                    db.rollback()
-                    if not exc.retryable:
-                        self._mark_failed(job_id, exc.message)
+                    async with self._work_sem:
+                        summary = await finalize_job_result(job, result, self.settings.result_dir)
+                except ResultProcessingError as exc:
+                    finalize_failures += 1
+                    if finalize_failures >= 3:
+                        self._mark_failed(job_id, f"结果文件处理失败：{exc}")
                         return
-                    poll_failures += 1
-                    meta["poll_failures"] = poll_failures
-                    current = db.get(RecognitionJob, job_id)
-                    if current:
-                        current.provider_meta_json = json.dumps(meta, ensure_ascii=False)
-                        current.progress_message = f"供应商服务暂时不可用，正在重试（{poll_failures}/5）"
-                        db.commit()
-                        if poll_failures >= 5:
-                            current.status = "failed"
-                            current.error_message = "连续查询供应商任务失败，请稍后重新提交"
-                            current.completed_at = utcnow()
-                            current.progress_message = "查询失败"
-                            db.commit()
-                            return
                     await asyncio.sleep(max(3.0, self.settings.job_poll_seconds))
                     continue
                 except Exception:
-                    db.rollback()
-                    logger.exception("unexpected provider polling failure: %s", job_id)
-                    poll_failures += 1
-                    if poll_failures >= 5:
-                        self._mark_failed(job_id, "查询任务状态失败，请稍后重试")
+                    logger.exception("result finalization failed: %s", job_id)
+                    finalize_failures += 1
+                    if finalize_failures >= 3:
+                        self._mark_failed(job_id, "供应商已完成解析，但结果整理失败，请稍后重新提交")
                         return
                     await asyncio.sleep(max(3.0, self.settings.job_poll_seconds))
                     continue
+                self._mark_succeeded(job_id, summary)
+                return
 
-                poll_failures = 0
-                meta["poll_failures"] = 0
-                if result.state == "failed":
-                    current = db.get(RecognitionJob, job_id)
-                    if current:
-                        current.status = "failed"
-                        current.error_message = (result.error or "供应商解析失败")[:2000]
-                        current.progress_message = "解析失败"
-                        current.provider_meta_json = json.dumps(meta, ensure_ascii=False)
-                        current.completed_at = utcnow()
-                        if current.created_at:
-                            current.duration_ms = max(0, int((current.completed_at - current.created_at).total_seconds() * 1000))
-                        db.commit()
-                    return
-
-                if result.state == "succeeded":
-                    current = db.get(RecognitionJob, job_id)
-                    if not current:
-                        return
-                    current.progress = max(current.progress, 96)
-                    current.progress_message = "正在下载并整理结果"
-                    current.provider_meta_json = json.dumps(meta, ensure_ascii=False)
-                    db.commit()
-                    try:
-                        summary = await finalize_job_result(current, result, self.settings.result_dir)
-                    except ResultProcessingError as exc:
-                        db.rollback()
-                        finalize_failures += 1
-                        if finalize_failures >= 3:
-                            self._mark_failed(job_id, f"结果文件处理失败：{exc}")
-                            return
-                        await asyncio.sleep(max(3.0, self.settings.job_poll_seconds))
-                        continue
-                    except Exception:
-                        db.rollback()
-                        logger.exception("result finalization failed: %s", job_id)
-                        finalize_failures += 1
-                        if finalize_failures >= 3:
-                            self._mark_failed(job_id, "供应商已完成解析，但结果整理失败，请稍后重新提交")
-                            return
-                        await asyncio.sleep(max(3.0, self.settings.job_poll_seconds))
-                        continue
-                    current = db.get(RecognitionJob, job_id)
-                    if not current:
-                        return
-                    current.status = "succeeded"
-                    current.progress = 100
-                    current.progress_message = "解析完成"
-                    current.error_message = None
-                    current.result_summary_json = json.dumps(summary, ensure_ascii=False)
-                    if summary.get("page_count"):
-                        current.page_count = int(summary["page_count"])
-                    current.completed_at = utcnow()
-                    if current.created_at:
-                        current.duration_ms = max(0, int((current.completed_at - current.created_at).total_seconds() * 1000))
-                    db.commit()
-                    return
-
-                current = db.get(RecognitionJob, job_id)
-                if not current:
-                    return
-                current.progress = max(current.progress, min(95, int(result.progress or 20)))
-                current.progress_message = (result.message or "供应商正在处理")[:500]
-                current.provider_meta_json = json.dumps(meta, ensure_ascii=False)
-                db.commit()
-            finally:
-                db.close()
-
+            self._update_poll_progress(
+                job_id,
+                min(95, int(result.progress or 20)),
+                result.message or "供应商正在处理",
+                meta,
+            )
             await asyncio.sleep(max(1.0, self.settings.job_poll_seconds))
 
 

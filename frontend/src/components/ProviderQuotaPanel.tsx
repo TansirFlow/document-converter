@@ -12,7 +12,7 @@ const STATUS_LABEL: Record<string, string> = {
   error: '额度查询失败',
 };
 
-export default function ProviderQuotaPanel() {
+export default function ProviderQuotaPanel({ refreshSignal = 0 }: { refreshSignal?: number }) {
   const [snapshot, setSnapshot] = useState<QuotaSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -32,6 +32,7 @@ export default function ProviderQuotaPanel() {
   }, []);
 
   useEffect(() => { void load(false); }, [load]);
+  useEffect(() => { if (refreshSignal > 0) void load(true); }, [refreshSignal, load]);
 
   return (
     <section className="panel quota-panel">

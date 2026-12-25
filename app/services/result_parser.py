@@ -8,6 +8,7 @@ import mimetypes
 import posixpath
 import re
 import shutil
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -180,7 +181,7 @@ async def _finalize_mineru_zip(job: RecognitionJob, result_url: str, result_dir:
     zip_path = result_dir / "provider-result.zip"
     await download_file(client, result_url, zip_path, limit=MAX_RESULT_BYTES)
     source_dir = result_dir / "source"
-    entries = _safe_extract_zip(zip_path, source_dir)
+    entries = await asyncio.to_thread(_safe_extract_zip, zip_path, source_dir)
 
     assets_dir = result_dir / "assets" / "mineru"
     mapping: dict[str, str] = {}
@@ -367,7 +368,8 @@ async def _finalize_paddle(job: RecognitionJob, result_url: str, result_dir: Pat
     if job_options.get("exportWord") and combined:
         try:
             docx_target = result_dir / "result.docx"
-            generate_docx(
+            await asyncio.to_thread(
+                generate_docx,
                 combined,
                 docx_target,
                 assets_dir=result_dir / "assets",
@@ -396,15 +398,25 @@ async def _finalize_paddle(job: RecognitionJob, result_url: str, result_dir: Pat
 
 def build_bundle_zip(result_dir: Path) -> Path:
     bundle = result_dir / "bundle.zip"
-    with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for path in sorted(result_dir.rglob("*")):
-            if not path.is_file():
-                continue
-            rel = path.relative_to(result_dir).as_posix()
-            if rel in {"bundle.zip", "provider-result.zip"} or rel.startswith("source/"):
-                continue
-            archive.write(path, arcname=rel)
-    return bundle
+    temp = result_dir / f"bundle.{uuid.uuid4().hex}.tmp.zip"
+    try:
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for path in sorted(result_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(result_dir).as_posix()
+                if (
+                    rel in {"bundle.zip", "provider-result.zip"}
+                    or rel.startswith("source/")
+                    or ".tmp." in path.name
+                ):
+                    continue
+                archive.write(path, arcname=rel)
+        temp.replace(bundle)
+        return bundle
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 async def finalize_job_result(job: RecognitionJob, poll: PollResult, root_dir: Path) -> dict[str, Any]:
@@ -420,7 +432,7 @@ async def finalize_job_result(job: RecognitionJob, poll: PollResult, root_dir: P
             normalized = await _finalize_paddle(job, poll.result_url or "", result_dir, client)
         else:
             raise ResultProcessingError("不支持的供应商结果类型")
-    build_bundle_zip(result_dir)
+    await asyncio.to_thread(build_bundle_zip, result_dir)
     result_meta = normalized.get("meta") or {}
     word_path = result_dir / "result.docx"
     summary = {

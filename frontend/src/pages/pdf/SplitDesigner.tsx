@@ -45,7 +45,11 @@ export default function SplitDesigner({ info, onConfig }: { info: PdfInspectResu
         <div className="segment-result"><strong>{segments.length}</strong><span>个输出文件</span></div>
       </div>
       <div className="split-segment-chips">{segments.map((segment, index) => <span key={`${segment.start}-${segment.end}`} style={{ '--segment-color': SEGMENT_COLORS[index % SEGMENT_COLORS.length] } as React.CSSProperties}>分段 {index + 1}<b>{segment.start === segment.end ? `第 ${segment.start} 页` : `${segment.start}–${segment.end} 页`}</b></span>)}</div>
-      <p className="visual-hint"><Scissors size={15} /> 点击任意两页之间的“在此处分隔”按钮即可像使用剪刀一样插入或取消分隔线。</p>
+      {total <= 1 ? (
+        <div className="notice notice--warning">当前 PDF 仅有 1 页，无法继续拆分；请上传至少 2 页的文档。</div>
+      ) : (
+        <p className="visual-hint"><Scissors size={15} /> 点击任意两页之间的“在此处分隔”按钮即可像使用剪刀一样插入或取消分隔线。</p>
+      )}
       <div className="split-grid">
         {visiblePages.map((page, index) => {
           const segmentIndex = segmentByPage.get(page.index) || 0;

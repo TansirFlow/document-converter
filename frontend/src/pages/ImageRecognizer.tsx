@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  ArrowRight, CheckCircle2, FileImage, FileText, ImagePlus, Info, LoaderCircle, ScanText,
-  Sparkles, Trash2, UploadCloud, WandSparkles,
+  ArrowRight, CheckCircle2, FileImage, FileText, ImagePlus, Info, ScanText,
+  Sparkles, Trash2, WandSparkles,
 } from 'lucide-react';
 import { catalogApi, jobsApi } from '../api';
 import { PageLoading, ProviderMark, formatBytes } from '../components/ui';
@@ -20,7 +20,29 @@ const GOALS: { id: Goal; name: string; desc: string; output: string; icon: JSX.E
 const IMAGE_OR_PDF = ['pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'tif', 'tiff', 'gif'];
 const FILE_ACCEPT = '.pdf,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff,.gif';
 const uid = () => Math.random().toString(36).slice(2, 10);
-const extOf = (name: string) => name.split('.').pop()?.toLowerCase() || '';
+const extOf = (name: string) => (name.includes('.') ? name.split('.').pop()?.toLowerCase() || '' : '');
+
+function mimeToImageExt(mime: string): string {
+  const lower = mime.toLowerCase();
+  if (lower === 'image/jpeg' || lower === 'image/jpg') return 'jpg';
+  if (lower === 'image/webp') return 'webp';
+  if (lower === 'image/bmp') return 'bmp';
+  if (lower === 'image/gif') return 'gif';
+  if (lower === 'image/tiff' || lower === 'image/tif') return 'tif';
+  return 'png';
+}
+
+function normalizeClipboardImage(file: File, index: number): File {
+  const ext = extOf(file.name);
+  if (file.name && IMAGE_OR_PDF.includes(ext)) return file;
+  const fallbackExt = mimeToImageExt(file.type);
+  const suffix = index > 0 ? `-${index + 1}` : '';
+  const name = `pasted-image-${Date.now()}${suffix}.${fallbackExt}`;
+  return new File([file], name, {
+    type: file.type || `image/${fallbackExt === 'jpg' ? 'jpeg' : fallbackExt}`,
+    lastModified: Date.now(),
+  });
+}
 
 function defaultOptions(model: ModelDef): Record<string, unknown> {
   const result: Record<string, unknown> = {};
@@ -118,7 +140,7 @@ export default function ImageRecognitionStudio() {
     [items, maxMb],
   );
 
-  const addFiles = (incoming: File[]) => {
+  const addFiles = useCallback((incoming: File[]) => {
     setError('');
     setSubmittedIds([]);
     const accepted = incoming.filter((file) => IMAGE_OR_PDF.includes(extOf(file.name)));
@@ -133,7 +155,26 @@ export default function ImageRecognitionStudio() {
       return { uid: uid(), file, previewUrl };
     });
     if (next.length) setItems((prev) => [...prev, ...next]);
-  };
+  }, [items.length]);
+
+  useEffect(() => {
+    if (loadingCatalog || Boolean(catalogError) || busy) return;
+    const handlePaste = (event: ClipboardEvent) => {
+      const clipboardItems = Array.from(event.clipboardData?.items || []);
+      const fromItems = clipboardItems
+        .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+        .map((item) => item.getAsFile())
+        .filter((file): file is File => Boolean(file));
+      const rawFiles = fromItems.length
+        ? fromItems
+        : Array.from(event.clipboardData?.files || []).filter((file) => file.type.startsWith('image/'));
+      if (!rawFiles.length) return;
+      event.preventDefault();
+      addFiles(rawFiles.map((file, index) => normalizeClipboardImage(file, index)));
+    };
+    window.addEventListener('paste', handlePaste);
+    return () => window.removeEventListener('paste', handlePaste);
+  }, [loadingCatalog, catalogError, busy, addFiles]);
 
   const removeItem = (id: string) => {
     setItems((prev) => {
@@ -220,6 +261,7 @@ export default function ImageRecognitionStudio() {
             <span className="dropzone__icon"><ImagePlus size={26} /></span>
             <strong>拖拽图片或 PDF 到这里</strong>
             <p>也可以点击选择文件；不会在浏览器内修改原文件。</p>
+            <span className="paste-hint">支持 Ctrl+V 直接粘贴截图</span>
           </div>
           {items.length > 0 && (
             <div className="recognition-files">
@@ -233,7 +275,7 @@ export default function ImageRecognitionStudio() {
                       {item.previewUrl ? <img src={item.previewUrl} alt={item.file.name} /> : <FileText size={25} />}
                     </div>
                     <div className="recognition-file__info"><strong>{item.file.name}</strong><small>{formatBytes(item.file.size)} · {ext.toUpperCase()}</small>{!supported && <em>当前模型不支持此格式</em>}{!sizeOk && <em>超过 {maxMb} MB 限制</em>}</div>
-                    <button className="icon-button" onClick={() => removeItem(item.uid)} disabled={busy}><Trash2 size={16} /></button>
+                    <button type="button" className="icon-button" aria-label="移除文件" onClick={() => removeItem(item.uid)} disabled={busy}><Trash2 size={16} /></button>
                   </div>
                 );
               })}

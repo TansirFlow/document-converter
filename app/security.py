@@ -5,7 +5,8 @@ import hashlib
 import hmac
 import re
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -24,6 +25,31 @@ def iso_dt(value: datetime | None) -> str | None:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def local_timezone():
+    tz_name = get_settings().app_timezone or "Asia/Shanghai"
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "PRC", "CST"}:
+            return timezone(timedelta(hours=8))
+        return timezone.utc
+
+
+def local_day_start_utc(days_ago: int = 0) -> datetime:
+    tz = local_timezone()
+    now_local = datetime.now(tz)
+    target = (now_local - timedelta(days=days_ago)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return target.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def local_date_str(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(local_timezone()).date().isoformat()
 
 
 def normalize_email(email: str) -> str:

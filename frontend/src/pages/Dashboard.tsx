@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ArrowRight, Clock3, FileCheck2, Layers3, ScanText, Sparkles, UploadCloud } from 'lucide-react';
+import { AlertCircle, ArrowRight, Clock3, FileCheck2, ImagePlus, Layers3, RefreshCw, ScanText, Scissors, Sparkles, UploadCloud } from 'lucide-react';
 import { accountApi, catalogApi } from '../api';
 import { useAuth } from '../auth';
 import { EmptyState, PageLoading, ProviderMark, StatusBadge, featureLabel, formatDate } from '../components/ui';
@@ -11,14 +11,61 @@ export default function DashboardPage() {
   const [data, setData] = useState<AccountOverview | null>(null);
   const [providers, setProviders] = useState<ProviderDef[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
-  useEffect(() => {
-    Promise.all([accountApi.overview(), catalogApi.get()])
-      .then(([overview, catalog]) => { setData(overview); setProviders(catalog.providers); })
-      .finally(() => setLoading(false));
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const [overview, catalog] = await Promise.all([accountApi.overview(), catalogApi.get()]);
+      setData(overview);
+      setProviders(catalog.providers);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '无法加载工作台数据');
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
-  if (loading || !data) return <PageLoading label="正在整理工作台" />;
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const activeCount = data?.stats.active ?? 0;
+  useEffect(() => {
+    if (activeCount <= 0) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      accountApi.overview()
+        .then((overview) => {
+          if (!cancelled) setData(overview);
+        })
+        .catch(() => undefined);
+    }, 4000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeCount]);
+
+  if (loading) return <PageLoading label="正在整理工作台" />;
+  if (!data) {
+    return (
+      <div className="panel" style={{ padding: 24 }}>
+        <div className="error-banner" style={{ marginTop: 0 }}>
+          <AlertCircle size={20} />
+          <div style={{ flex: 1 }}>
+            <strong>工作台加载失败</strong>
+            <p>{error || '请求失败，请检查网络后重试'}</p>
+          </div>
+          <button type="button" className="button button--secondary button--small" onClick={() => void load()}>
+            <RefreshCw size={14} /> 重试
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   const { stats, recentJobs } = data;
   const cards = [
@@ -69,6 +116,28 @@ export default function DashboardPage() {
               </div>
             </Link>
           ))}
+        </div>
+      </section>
+
+      <section className="section-block">
+        <div className="section-heading"><div><div className="eyebrow">DOCUMENT TOOLBOX</div><h2>快捷工具</h2></div><Link to="/app/tools" className="text-link">打开文档工具箱 <ArrowRight size={15} /></Link></div>
+        <div className="quick-tools-strip">
+          <Link to="/app/tools" className="quick-tool-card">
+            <span className="quick-tool-card__icon"><Scissors size={20} /></span>
+            <div>
+              <strong>PDF 可视化编辑</strong>
+              <p>合并、拆分、拖拽裁切、旋转与页面整理，本地处理不上传第三方</p>
+            </div>
+            <span className="quick-tool-card__arrow"><ArrowRight size={17} /></span>
+          </Link>
+          <Link to="/app/tools?mode=recognition" className="quick-tool-card">
+            <span className="quick-tool-card__icon"><ImagePlus size={20} /></span>
+            <div>
+              <strong>图片识别与文字提取</strong>
+              <p>上传截图、扫描件或 PDF，批量 OCR 提取文字或一键转 Word</p>
+            </div>
+            <span className="quick-tool-card__arrow"><ArrowRight size={17} /></span>
+          </Link>
         </div>
       </section>
 

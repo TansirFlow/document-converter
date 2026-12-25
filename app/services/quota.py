@@ -11,12 +11,16 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from ..models import ProviderConfig, RecognitionJob, utcnow
-from ..security import decrypt_secret, iso_dt
+from ..security import decrypt_secret, iso_dt, local_day_start_utc
 
 QUOTA_CACHE_TTL_SECONDS = 60
 _MINERU_QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 DEFAULT_PADDLE_DAILY_QUOTA = 20_000
 MAX_MANUAL_DAILY_QUOTA = 10_000_000
+
+
+def invalidate_quota_cache() -> None:
+    _MINERU_QUOTA_CACHE.clear()
 
 
 def manual_daily_quota_pages(config: ProviderConfig | None) -> int | None:
@@ -142,7 +146,7 @@ def _paddle_quota(config: ProviderConfig | None) -> dict[str, Any]:
 
 
 def _local_stats(db: Session, provider: str) -> dict[str, int]:
-    today_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = local_day_start_utc(0)
     provider_filter = RecognitionJob.provider == provider
     total_jobs = db.scalar(select(func.count(RecognitionJob.id)).where(provider_filter)) or 0
     today_jobs = db.scalar(select(func.count(RecognitionJob.id)).where(provider_filter, RecognitionJob.created_at >= today_start)) or 0

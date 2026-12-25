@@ -15,6 +15,7 @@ from PIL import Image
 from pypdf import PdfReader
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..bootstrap import get_system_setting, provider_models_state
 from ..catalog import get_feature, get_model, get_provider
@@ -24,6 +25,7 @@ from ..deps import AuthContext, client_ip, get_auth_context, require_csrf
 from ..models import AuditLog, ProviderConfig, RecognitionJob, utcnow
 from ..security import iso_dt
 from ..serializers import job_public
+from ..services.docx_export import generate_docx
 from ..services.job_runner import get_job_runner
 from ..services.result_parser import build_bundle_zip
 
@@ -111,6 +113,62 @@ def _job_dir(root: Path, job_id: str) -> Path:
     if not target.is_relative_to(resolved_root):
         raise HTTPException(status_code=400, detail="非法的任务目录")
     return target
+
+
+def _inspect_uploaded_file(target: Path, ext: str, feature_def: dict[str, Any]) -> int | None:
+    with target.open("rb") as handle:
+        signature = handle.read(8)
+    if ext == "pdf" and not signature.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="文件内容不是有效的 PDF")
+    if ext == "pdf":
+        try:
+            reader = PdfReader(str(target))
+            if reader.is_encrypted:
+                decrypted = False
+                try:
+                    decrypted = bool(reader.decrypt(""))
+                except Exception:
+                    decrypted = False
+                if not decrypted:
+                    raise HTTPException(status_code=400, detail="暂不支持有密码保护的 PDF，请先解除密码后再上传")
+            page_count = len(reader.pages)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="无法读取 PDF 文件，文件可能已损坏") from exc
+        if page_count <= 0:
+            raise HTTPException(status_code=400, detail="PDF 文件中没有可用页面")
+        max_pages = feature_def.get("max_pages")
+        if max_pages and page_count > int(max_pages):
+            raise HTTPException(status_code=400, detail=f"该识别类型最多支持 {max_pages} 页，当前 PDF 共 {page_count} 页")
+        return page_count
+    if ext in IMAGE_UPLOAD_EXTENSIONS:
+        try:
+            with Image.open(target) as image:
+                image.verify()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="无法读取图片文件，文件可能已损坏") from exc
+        return 1
+    return None
+
+
+def _build_pdf_zip_atomic(result_dir: Path, outputs_dir: Path, output_files: list[dict[str, Any]]) -> Path:
+    target = result_dir / "pdf-results.zip"
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+    temp = result_dir / f"pdf-results.{uuid.uuid4().hex}.tmp.zip"
+    try:
+        with zipfile.ZipFile(temp, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for item in output_files:
+                name = Path(str(item.get("name") or "")).name
+                source = (outputs_dir / name).resolve()
+                if name and source.is_relative_to(outputs_dir) and source.is_file():
+                    archive.write(source, arcname=name)
+        temp.replace(target)
+        return target
+    except Exception:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def _audit(db: Session, user_id: int, action: str, request: Request, job_id: str, detail: dict[str, Any] | None = None) -> None:
@@ -243,26 +301,7 @@ async def create_job(
                     handle.write(chunk)
             if file_size == 0:
                 raise HTTPException(status_code=400, detail="上传文件为空")
-            with target.open("rb") as handle:
-                signature = handle.read(8)
-            if ext == "pdf" and not signature.startswith(b"%PDF-"):
-                raise HTTPException(status_code=400, detail="文件内容不是有效的 PDF")
-            if ext == "pdf":
-                try:
-                    reader = PdfReader(str(target))
-                    page_count = len(reader.pages)
-                except Exception as exc:
-                    raise HTTPException(status_code=400, detail="无法读取 PDF 文件，文件可能已损坏或加密") from exc
-                max_pages = feature_def.get("max_pages")
-                if max_pages and page_count > int(max_pages):
-                    raise HTTPException(status_code=400, detail=f"该识别类型最多支持 {max_pages} 页，当前 PDF 共 {page_count} 页")
-            elif ext in IMAGE_UPLOAD_EXTENSIONS:
-                try:
-                    with Image.open(target) as image:
-                        image.verify()
-                except Exception as exc:
-                    raise HTTPException(status_code=400, detail="无法读取图片文件，文件可能已损坏") from exc
-                page_count = 1
+            page_count = await run_in_threadpool(_inspect_uploaded_file, target, ext, feature_def)
             stored_rel = f"uploads/{job_id}/source.{ext}"
         except Exception:
             if job_dir.exists():
@@ -319,7 +358,13 @@ def get_job_asset(job_id: str, asset_path: str, ctx: AuthContext = Depends(get_a
     target = (assets_root / decoded).resolve()
     if not target.is_relative_to(assets_root) or not target.is_file():
         raise HTTPException(status_code=404, detail="资源不存在")
-    return FileResponse(target)
+    headers = {
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=3600",
+    }
+    if target.suffix.lower() == ".svg":
+        return FileResponse(target, filename=target.name, headers=headers)
+    return FileResponse(target, headers=headers)
 
 
 @router.get("/{job_id}/download")
@@ -341,13 +386,7 @@ def download_job_result(
             target = result_dir / "normalized.json"
             filename = "normalized.json"
         elif format == "zip":
-            target = result_dir / "pdf-results.zip"
-            with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                for item in output_files:
-                    name = Path(str(item.get("name") or "")).name
-                    source = (outputs_dir / name).resolve()
-                    if name and source.is_relative_to(outputs_dir) and source.is_file():
-                        archive.write(source, arcname=name)
+            target = _build_pdf_zip_atomic(result_dir, outputs_dir, output_files)
             filename = "pdf-results.zip"
         elif format.startswith("file-"):
             try:
@@ -377,6 +416,129 @@ def download_job_result(
     base = Path(job.original_filename or f"document-{job.id[:8]}").stem
     suffix = {"md": ".md", "json": ".json", "txt": ".txt", "zip": ".zip", "docx": ".docx", "provider-zip": "-mineru.zip"}[format]
     return FileResponse(target, media_type=media_type, filename=f"{base}{suffix}")
+
+
+@router.post("/{job_id}/retry")
+async def retry_job(job_id: str, request: Request, ctx: AuthContext = Depends(require_csrf), db: Session = Depends(get_db)):
+    source_job = _extract_job_or_404(job_id, ctx, db)
+    if source_job.task_type != "recognition" or source_job.provider == "local":
+        raise HTTPException(status_code=400, detail="仅支持重新提交文档识别任务")
+    if source_job.status not in {"failed", "cancelled"}:
+        raise HTTPException(status_code=400, detail="只有失败或已取消的任务可以重新提交")
+
+    provider_def = get_provider(source_job.provider)
+    feature_def = get_feature(source_job.provider, source_job.feature)
+    model_def = get_model(source_job.provider, source_job.feature, source_job.model)
+    if not provider_def or not feature_def or not model_def:
+        raise HTTPException(status_code=400, detail="原任务的供应商或模型已不可用")
+    config = db.get(ProviderConfig, source_job.provider)
+    if not config or not config.enabled:
+        raise HTTPException(status_code=400, detail="该供应商当前不可用")
+    if f"{source_job.provider}:{source_job.feature}:{source_job.model}" in provider_models_state(config)["disabled_models"]:
+        raise HTTPException(status_code=400, detail="该模型已由管理员停用")
+    if feature_def.get("requires_token") and not config.api_key_encrypted:
+        raise HTTPException(status_code=400, detail="该供应商尚未配置鉴权信息，请联系管理员")
+
+    active_limit = 20 if ctx.user.role == "admin" else 5
+    active_count = db.scalar(
+        select(func.count(RecognitionJob.id)).where(
+            RecognitionJob.user_id == ctx.user.id,
+            RecognitionJob.status.in_(["queued", "submitting", "processing"]),
+        )
+    ) or 0
+    if active_count >= active_limit:
+        raise HTTPException(status_code=429, detail=f"同时进行的任务已达上限（{active_limit} 个），请等待已有任务完成")
+
+    settings = get_settings()
+    new_job_id = uuid.uuid4().hex
+    stored_rel: str | None = None
+    if source_job.input_mode == "upload":
+        if not source_job.stored_input_path:
+            raise HTTPException(status_code=400, detail="原任务的上传文件已不存在，请重新上传")
+        src_path = (settings.data_dir / source_job.stored_input_path).resolve()
+        if not src_path.is_relative_to(settings.upload_dir.resolve()) or not src_path.is_file():
+            raise HTTPException(status_code=400, detail="原任务的上传文件已不存在，请重新上传")
+        dest_dir = _job_dir(settings.upload_dir, new_job_id)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / src_path.name
+        try:
+            await run_in_threadpool(shutil.copy2, src_path, dest_path)
+        except OSError as exc:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise HTTPException(status_code=500, detail="复制原文件失败，请重新上传") from exc
+        stored_rel = f"uploads/{new_job_id}/{src_path.name}"
+
+    new_job = RecognitionJob(
+        id=new_job_id,
+        user_id=ctx.user.id,
+        task_type="recognition",
+        provider=source_job.provider,
+        feature=source_job.feature,
+        model=source_job.model,
+        input_mode=source_job.input_mode,
+        source_url=source_job.source_url,
+        original_filename=source_job.original_filename,
+        stored_input_path=stored_rel,
+        content_type=source_job.content_type,
+        file_size=source_job.file_size,
+        page_count=source_job.page_count,
+        options_json=source_job.options_json,
+        status="queued",
+        progress=0,
+        progress_message="已重新加入队列，等待提交",
+    )
+    db.add(new_job)
+    _audit(db, ctx.user.id, "job.retry", request, new_job_id, {"sourceJobId": source_job.id, "provider": new_job.provider, "model": new_job.model})
+    db.commit()
+    try:
+        get_job_runner().notify()
+    except RuntimeError:
+        pass
+    return {"job": job_public(new_job)}
+
+
+@router.post("/{job_id}/export-word")
+async def export_job_word(job_id: str, request: Request, ctx: AuthContext = Depends(require_csrf), db: Session = Depends(get_db)):
+    job = _extract_job_or_404(job_id, ctx, db)
+    if job.task_type != "recognition" or job.provider == "local":
+        raise HTTPException(status_code=400, detail="仅支持将文档识别结果导出为 Word")
+    if job.status != "succeeded":
+        raise HTTPException(status_code=409, detail="任务尚未完成")
+    result_dir = _job_dir(get_settings().result_dir, job.id)
+    docx_target = result_dir / "result.docx"
+    summary = json.loads(job.result_summary_json or "{}")
+    if not docx_target.is_file():
+        md_path = result_dir / "result.md"
+        markdown = ""
+        if md_path.is_file():
+            markdown = md_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not markdown:
+            norm_path = result_dir / "normalized.json"
+            if norm_path.is_file():
+                normalized = json.loads(norm_path.read_text(encoding="utf-8"))
+                markdown = "\n\n".join(str(p.get("markdown") or "") for p in normalized.get("pages") or []).strip()
+        if not markdown:
+            raise HTTPException(status_code=400, detail="当前识别结果没有可导出的文本内容")
+        title = Path(job.original_filename or f"document-{job.id[:8]}").stem
+        await run_in_threadpool(
+            generate_docx,
+            markdown,
+            docx_target,
+            assets_dir=result_dir / "assets",
+            job_id=job.id,
+            title=title,
+        )
+        await run_in_threadpool(build_bundle_zip, result_dir)
+    word_bytes = docx_target.stat().st_size
+    word_source = summary.get("word_source") or ("paddle" if job.provider == "paddle" else "local")
+    summary.update({"has_word": True, "word_bytes": word_bytes, "word_source": word_source})
+    job.result_summary_json = json.dumps(summary, ensure_ascii=False)
+    summary_path = result_dir / "summary.json"
+    if summary_path.is_file():
+        summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    _audit(db, ctx.user.id, "job.export_word", request, job.id, {"wordBytes": word_bytes})
+    db.commit()
+    return {"job": job_public(job)}
 
 
 @router.post("/{job_id}/cancel")

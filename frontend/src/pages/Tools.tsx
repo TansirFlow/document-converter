@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type DragEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowDown, ArrowRight, ArrowUp, Combine, Crop, FileMinus, FileOutput, FileText, GripVertical, LayoutGrid,
   LoaderCircle, RotateCw, ScanText, Scissors, UploadCloud, X,
@@ -33,9 +33,12 @@ const emptyConfig: DesignerConfig = { options: {}, valid: false, summary: '' };
 
 export default function ToolsPage() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const inputRef = useRef<HTMLInputElement>(null);
   const fileDragRef = useRef<number | null>(null);
-  const [operation, setOperation] = useState<OpId>('merge');
+  const initialOp = OPS.some((item) => item.id === searchParams.get('op')) ? (searchParams.get('op') as OpId) : 'merge';
+  const initialMode: 'pdf' | 'recognition' = searchParams.get('mode') === 'recognition' ? 'recognition' : 'pdf';
+  const [operation, setOperation] = useState<OpId>(initialOp);
   const [files, setFiles] = useState<UploadItem[]>([]);
   const [toolConfig, setToolConfig] = useState<DesignerConfig>(emptyConfig);
   const [dragging, setDragging] = useState(false);
@@ -43,16 +46,33 @@ export default function ToolsPage() {
   const [fileDrop, setFileDrop] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [outputName, setOutputName] = useState('merged.pdf');
-  const [toolboxMode, setToolboxMode] = useState<'pdf' | 'recognition'>('pdf');
+  const [outputName, setOutputName] = useState(OPS.find((item) => item.id === initialOp)!.output);
+  const [toolboxMode, setToolboxMode] = useState<'pdf' | 'recognition'>(initialMode);
   const currentOp = OPS.find((item) => item.id === operation)!;
   const firstInspection = files[0]?.inspection;
   const inspecting = files.some((item) => !item.inspection && !item.error);
   const totalPages = files.reduce((sum, item) => sum + (item.inspection?.pageCount || 0), 0);
 
+  const switchMode = (nextMode: 'pdf' | 'recognition') => {
+    setToolboxMode(nextMode);
+    const next = new URLSearchParams(searchParams);
+    if (nextMode === 'recognition') {
+      next.set('mode', 'recognition');
+      next.delete('op');
+    } else {
+      next.delete('mode');
+      next.set('op', operation);
+    }
+    setSearchParams(next, { replace: true });
+  };
+
   const resetForOperation = (next: OpId) => {
     setOperation(next); setFiles([]); setToolConfig(emptyConfig); setError(''); setDragging(false); setFileDrag(null); setFileDrop(null);
     setOutputName(OPS.find((item) => item.id === next)!.output);
+    const params = new URLSearchParams(searchParams);
+    params.delete('mode');
+    params.set('op', next);
+    setSearchParams(params, { replace: true });
   };
   const addFiles = async (incoming: File[]) => {
     if (!incoming.length) return;
@@ -116,8 +136,8 @@ export default function ToolsPage() {
     <div className="page-stack pdf-tools-page">
       <PageHeader eyebrow="DOCUMENT WORKBENCH" title="文档工具箱" description="既可以在真实 PDF 页面上可视化编辑，也可以上传图片或 PDF，选择 MinerU / PaddleOCR 完成文字提取、文档解析与 Word 导出。" />
       <div className="toolbox-mode-switch">
-        <button className={toolboxMode === 'pdf' ? 'active' : ''} onClick={() => setToolboxMode('pdf')}><Scissors size={18} /><div><strong>PDF 编辑与整理</strong><small>合并、拆分、裁切、旋转、提取、删除与页面整理</small></div></button>
-        <button className={toolboxMode === 'recognition' ? 'active' : ''} onClick={() => setToolboxMode('recognition')}><ScanText size={18} /><div><strong>图片识别与文字提取</strong><small>PNG / JPG / PDF → OCR 文字、Markdown 或 Word</small></div></button>
+        <button className={toolboxMode === 'pdf' ? 'active' : ''} onClick={() => switchMode('pdf')}><Scissors size={18} /><div><strong>PDF 编辑与整理</strong><small>合并、拆分、裁切、旋转、提取、删除与页面整理</small></div></button>
+        <button className={toolboxMode === 'recognition' ? 'active' : ''} onClick={() => switchMode('recognition')}><ScanText size={18} /><div><strong>图片识别与文字提取</strong><small>PNG / JPG / PDF → OCR 文字、Markdown 或 Word</small></div></button>
       </div>
       {toolboxMode === 'recognition' ? <ImageRecognizer /> : <>
       <div className="tool-op-grid">

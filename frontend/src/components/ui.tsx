@@ -72,9 +72,47 @@ const STATUS_CLASS: Record<string, string> = {
   queued: 'waiting', submitting: 'waiting', processing: 'running', succeeded: 'success', failed: 'danger', cancelled: 'muted',
 };
 
+export function statusLabel(status: string): string {
+  return STATUS_LABEL[status] || status;
+}
+
+export async function copyText(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fall back to execCommand below
+    }
+  }
+  if (typeof document === 'undefined' || !document.body) return false;
+  const textarea = document.createElement('textarea');
+  try {
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '0';
+    textarea.style.left = '0';
+    textarea.style.width = '1px';
+    textarea.style.height = '1px';
+    textarea.style.padding = '0';
+    textarea.style.border = '0';
+    textarea.style.opacity = '0';
+    textarea.style.pointerEvents = 'none';
+    document.body.appendChild(textarea);
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return Boolean(document.execCommand('copy'));
+  } catch {
+    return false;
+  } finally {
+    if (textarea.parentNode) textarea.parentNode.removeChild(textarea);
+  }
+}
+
 export function StatusBadge({ status }: { status: Job['status'] | string }) {
   const Icon = status === 'succeeded' ? CheckCircle2 : status === 'failed' ? XCircle : status === 'processing' || status === 'submitting' ? LoaderCircle : status === 'cancelled' ? XCircle : Clock3;
-  return <span className={`status-badge status-badge--${STATUS_CLASS[status] || 'muted'}`}><Icon size={13} className={status === 'processing' || status === 'submitting' ? 'spin' : ''} />{STATUS_LABEL[status] || status}</span>;
+  return <span className={`status-badge status-badge--${STATUS_CLASS[status] || 'muted'}`}><Icon size={13} className={status === 'processing' || status === 'submitting' ? 'spin' : ''} />{statusLabel(status)}</span>;
 }
 
 export function formatBytes(bytes = 0) {

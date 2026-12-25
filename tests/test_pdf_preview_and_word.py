@@ -18,6 +18,7 @@ from app.serializers import job_public
 from app.services.docx_export import generate_docx
 from app.services.pdf_preview import render_pdf_page
 from app.services.result_parser import _finalize_mineru_zip, _finalize_paddle
+from conftest import csrf_headers, login_admin
 
 
 def make_pdf(page_count: int) -> bytes:
@@ -93,10 +94,12 @@ def make_job(provider: str, feature: str, model: str, *, options: dict | None = 
 
 
 def test_preview_endpoint_and_pdfium_concurrent_rendering(client):
-    from conftest import login_admin
-
-    _, _ = login_admin(client)
-    inspected = client.post("/api/pdf/inspect", files={"file": ("preview.pdf", make_pdf(3), "application/pdf")})
+    _, csrf = login_admin(client)
+    inspected = client.post(
+        "/api/pdf/inspect",
+        files={"file": ("preview.pdf", make_pdf(3), "application/pdf")},
+        headers=csrf_headers(csrf),
+    )
     assert inspected.status_code == 200, inspected.text
     info = inspected.json()
     page = client.get(f"/api/pdf/previews/{info['previewId']}/pages/1", params={"size": "thumb"})

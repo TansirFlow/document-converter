@@ -2,27 +2,60 @@ from __future__ import annotations
 
 import json
 import os
-from collections import Counter, defaultdict
+import time
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+from starlette.concurrency import run_in_threadpool
 
 from ..bootstrap import get_system_setting, provider_models_state, set_system_setting
-from ..catalog import PROVIDER_CATALOG, get_provider
+from ..catalog import PROVIDER_CATALOG
 from ..config import get_settings
 from ..database import get_db
-from ..deps import AuthContext, client_ip, require_admin
-from ..models import AuditLog, AuthSession, ProviderConfig, RecognitionJob, SystemSetting, User, utcnow
-from ..schemas import AdminUserCreateRequest, ProviderUpdateRequest, SystemSettingsRequest, TestProviderRequest, UserStatusRequest
-from ..security import decrypt_secret, encrypt_secret, hash_password, iso_dt, mask_api_key_encrypted, validate_email, validate_password
+from ..deps import AuthContext, client_ip, require_admin, require_admin_csrf
+from ..models import AuditLog, AuthSession, ProviderConfig, RecognitionJob, User, utcnow
+from ..schemas import (
+    AdminUserCreateRequest,
+    AdminUserResetPasswordRequest,
+    ProviderUpdateRequest,
+    SystemSettingsRequest,
+    TestProviderRequest,
+    UserStatusRequest,
+)
+from ..security import (
+    decrypt_secret,
+    encrypt_secret,
+    hash_password,
+    iso_dt,
+    local_date_str,
+    local_day_start_utc,
+    local_timezone,
+    mask_api_key_encrypted,
+    validate_email,
+    validate_password,
+)
 from ..serializers import job_public, user_public
-from ..services.quota import admin_quota_snapshot, manual_daily_quota_pages
+from ..services.quota import admin_quota_snapshot, invalidate_quota_cache, manual_daily_quota_pages
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
+_STORAGE_CACHE: tuple[float, int] = (0.0, 0)
+_STORAGE_CACHE_TTL = 30.0
+
+
+def _validate_http_url(url: str) -> str:
+    cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        raise HTTPException(status_code=400, detail="接口地址必须是有效的 http / https URL")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="接口地址必须是有效的 http / https URL")
+    return cleaned
 
 
 def _audit(db: Session, ctx: AuthContext, request: Request, action: str, target_type: str, target_id: str, detail: dict[str, Any] | None = None) -> None:
@@ -79,8 +112,7 @@ def _job_stats(db: Session) -> dict[str, Any]:
     succeeded = status_counts.get("succeeded", 0)
     failed = status_counts.get("failed", 0)
     completed = succeeded + failed
-    now = utcnow()
-    today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = local_day_start_utc(0)
     jobs_today = db.scalar(select(func.count(RecognitionJob.id)).where(RecognitionJob.created_at >= today_start)) or 0
     active = status_counts.get("queued", 0) + status_counts.get("submitting", 0) + status_counts.get("processing", 0)
     return {
@@ -94,7 +126,7 @@ def _job_stats(db: Session) -> dict[str, Any]:
     }
 
 
-def _storage_bytes() -> int:
+def _storage_bytes_uncached() -> int:
     settings = get_settings()
     total = 0
     for root in (settings.upload_dir, settings.result_dir):
@@ -109,69 +141,107 @@ def _storage_bytes() -> int:
     return total
 
 
+def _storage_bytes_cached() -> int:
+    global _STORAGE_CACHE
+    now = time.monotonic()
+    if now - _STORAGE_CACHE[0] < _STORAGE_CACHE_TTL:
+        return _STORAGE_CACHE[1]
+    size = _storage_bytes_uncached()
+    _STORAGE_CACHE = (now, size)
+    return size
+
+
 @router.get("/overview")
-def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depends(get_db)):
+async def overview(ctx: AuthContext = Depends(require_admin), db: Session = Depends(get_db)):
     users_total = db.scalar(select(func.count(User.id))) or 0
     enabled_users = db.scalar(select(func.count(User.id)).where(User.is_active.is_(True))) or 0
     seven_days_ago = utcnow() - timedelta(days=7)
     new_users_7d = db.scalar(select(func.count(User.id)).where(User.created_at >= seven_days_ago)) or 0
     stats = _job_stats(db)
-    jobs = db.scalars(select(RecognitionJob)).all()
-    pages = 0
-    durations: list[int] = []
-    provider_counter: Counter[tuple[str, str, str, str]] = Counter()
-    provider_success: Counter[str] = Counter()
-    provider_total: Counter[str] = Counter()
-    for job in jobs:
-        summary: dict[str, Any] = {}
-        try:
-            summary = json.loads(job.result_summary_json or "{}")
-        except json.JSONDecodeError:
-            pass
-        pages += int(summary.get("page_count") or job.page_count or 0)
-        if job.duration_ms:
-            durations.append(job.duration_ms)
-        provider_total[job.provider] += 1
-        if job.status == "succeeded":
-            provider_success[job.provider] += 1
-        provider_counter[(job.provider, job.feature, job.model, job.status)] += 1
 
-    timeline_start = (utcnow() - timedelta(days=13)).replace(hour=0, minute=0, second=0, microsecond=0)
-    timeline_days = [(timeline_start + timedelta(days=i)).date().isoformat() for i in range(14)]
+    pages = int(db.scalar(select(func.coalesce(func.sum(RecognitionJob.page_count), 0))) or 0)
+    avg_duration = db.scalar(
+        select(func.avg(RecognitionJob.duration_ms)).where(RecognitionJob.duration_ms.is_not(None), RecognitionJob.duration_ms > 0)
+    )
+    average_duration_ms = round(float(avg_duration)) if avg_duration else 0
+
+    provider_rows = db.execute(
+        select(
+            RecognitionJob.provider,
+            func.count(RecognitionJob.id),
+            func.coalesce(func.sum(case((RecognitionJob.status == "succeeded", 1), else_=0)), 0),
+        ).group_by(RecognitionJob.provider)
+    ).all()
+    provider_total = {str(p): int(total) for p, total, _ in provider_rows}
+    provider_success = {str(p): int(succ) for p, _, succ in provider_rows}
+
+    breakdown_rows = db.execute(
+        select(
+            RecognitionJob.provider,
+            RecognitionJob.feature,
+            RecognitionJob.model,
+            RecognitionJob.status,
+            func.count(RecognitionJob.id).label("cnt"),
+        )
+        .group_by(RecognitionJob.provider, RecognitionJob.feature, RecognitionJob.model, RecognitionJob.status)
+        .order_by(func.count(RecognitionJob.id).desc())
+        .limit(24)
+    ).all()
+    model_breakdown = [
+        {"provider": str(p), "feature": str(f), "model": str(m), "status": str(s), "count": int(c)}
+        for p, f, m, s, c in breakdown_rows
+    ]
+
+    tz = local_timezone()
+    today_local = datetime.now(tz).date()
+    timeline_days = [(today_local - timedelta(days=13 - i)).isoformat() for i in range(14)]
     timeline_map = {day: {"date": day, "total": 0, "succeeded": 0, "failed": 0} for day in timeline_days}
-    for job in jobs:
-        day = job.created_at.date().isoformat()
+    window_start_utc = local_day_start_utc(13)
+    recent_window_rows = db.execute(
+        select(RecognitionJob.created_at, RecognitionJob.status).where(RecognitionJob.created_at >= window_start_utc)
+    ).all()
+    for created_at, job_status in recent_window_rows:
+        day = local_date_str(created_at)
         if day in timeline_map:
             timeline_map[day]["total"] += 1
-            if job.status == "succeeded":
+            if job_status == "succeeded":
                 timeline_map[day]["succeeded"] += 1
-            elif job.status == "failed":
+            elif job_status == "failed":
                 timeline_map[day]["failed"] += 1
 
-    model_breakdown = [
-        {"provider": key[0], "feature": key[1], "model": key[2], "status": key[3], "count": count}
-        for key, count in provider_counter.most_common()
-    ]
     provider_names = {"mineru": "MinerU", "paddle": "PaddleOCR", "local": "文档工具箱"}
     provider_summary = [
         {
             "provider": provider,
             "name": provider_names.get(provider, PROVIDER_CATALOG.get(provider, {}).get("name", provider)),
-            "total": provider_total[provider],
-            "succeeded": provider_success[provider],
-            "successRate": round(provider_success[provider] * 100 / provider_total[provider], 1) if provider_total[provider] else 0,
+            "total": provider_total.get(provider, 0),
+            "succeeded": provider_success.get(provider, 0),
+            "successRate": round(provider_success.get(provider, 0) * 100 / provider_total[provider], 1) if provider_total.get(provider, 0) else 0,
         }
         for provider in ("mineru", "paddle", "local")
     ]
-    recent_jobs = db.scalars(select(RecognitionJob).order_by(RecognitionJob.created_at.desc()).limit(8)).all()
+    recent_jobs = db.scalars(
+        select(RecognitionJob).options(selectinload(RecognitionJob.user)).order_by(RecognitionJob.created_at.desc()).limit(8)
+    ).all()
     recent_users = db.scalars(select(User).order_by(User.created_at.desc()).limit(6)).all()
-    user_job_counts = dict(db.execute(select(RecognitionJob.user_id, func.count(RecognitionJob.id)).group_by(RecognitionJob.user_id)).all())
+    recent_user_ids = [user.id for user in recent_users]
+    user_job_counts: dict[int, int] = {}
+    if recent_user_ids:
+        user_job_counts = {
+            int(uid): int(cnt)
+            for uid, cnt in db.execute(
+                select(RecognitionJob.user_id, func.count(RecognitionJob.id))
+                .where(RecognitionJob.user_id.in_(recent_user_ids))
+                .group_by(RecognitionJob.user_id)
+            ).all()
+        }
+    storage_bytes = await run_in_threadpool(_storage_bytes_cached)
     return {
         "users": {"total": int(users_total), "active": int(enabled_users), "new7d": int(new_users_7d)},
         "jobs": stats,
         "pagesProcessed": pages,
-        "averageDurationMs": round(sum(durations) / len(durations)) if durations else 0,
-        "storageBytes": _storage_bytes(),
+        "averageDurationMs": average_duration_ms,
+        "storageBytes": storage_bytes,
         "providerSummary": provider_summary,
         "modelBreakdown": model_breakdown,
         "timeline": [timeline_map[d] for d in timeline_days],
@@ -204,11 +274,23 @@ def list_users(
     users = db.scalars(
         select(User).where(*filters).order_by(User.created_at.desc()).offset((page - 1) * page_size).limit(page_size)
     ).all()
+    user_ids = [user.id for user in users]
+    stats_by_user: dict[int, tuple[int, int]] = {}
+    if user_ids:
+        rows = db.execute(
+            select(
+                RecognitionJob.user_id,
+                func.count(RecognitionJob.id),
+                func.coalesce(func.sum(case((RecognitionJob.status == "succeeded", 1), else_=0)), 0),
+            )
+            .where(RecognitionJob.user_id.in_(user_ids))
+            .group_by(RecognitionJob.user_id)
+        ).all()
+        stats_by_user = {int(uid): (int(cnt), int(succ)) for uid, cnt, succ in rows}
     result = []
     for user in users:
-        job_count = db.scalar(select(func.count(RecognitionJob.id)).where(RecognitionJob.user_id == user.id)) or 0
-        succeeded = db.scalar(select(func.count(RecognitionJob.id)).where(RecognitionJob.user_id == user.id, RecognitionJob.status == "succeeded")) or 0
-        result.append({**user_public(user), "jobCount": int(job_count), "succeededCount": int(succeeded)})
+        job_count, succeeded = stats_by_user.get(user.id, (0, 0))
+        result.append({**user_public(user), "jobCount": job_count, "succeededCount": succeeded})
     return {"total": int(total), "page": page, "pageSize": page_size, "items": result}
 
 
@@ -216,7 +298,7 @@ def list_users(
 def create_user(
     payload: AdminUserCreateRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_admin),
+    ctx: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ):
     try:
@@ -225,6 +307,8 @@ def create_user(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="请填写显示名称")
     role = payload.role.strip().lower()
     if role not in {"user", "admin"}:
         raise HTTPException(status_code=400, detail="角色只能是普通用户或管理员")
@@ -232,7 +316,11 @@ def create_user(
         raise HTTPException(status_code=409, detail="该邮箱已存在")
     user = User(email=email, name=name, password_hash=hash_password(payload.password), role=role, is_active=payload.is_active)
     db.add(user)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该邮箱已存在") from exc
     _audit(db, ctx, request, "admin.user.create", "user", str(user.id), {"email": email, "role": role, "isActive": payload.is_active})
     db.commit()
     return {"user": user_public(user)}
@@ -243,25 +331,71 @@ def update_user_status(
     user_id: int,
     payload: UserStatusRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_admin),
+    ctx: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ):
     user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
-    if user.id == ctx.user.id and not payload.is_active:
-        raise HTTPException(status_code=400, detail="不能停用当前管理员账户")
-    if user.role == "admin" and not payload.is_active:
-        active_admins = db.scalar(select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))) or 0
-        if active_admins <= 1:
-            raise HTTPException(status_code=400, detail="不能停用唯一的管理员账户")
-    user.is_active = payload.is_active
-    if not payload.is_active:
-        for session in db.scalars(select(AuthSession).where(AuthSession.user_id == user.id)).all():
-            db.delete(session)
-    _audit(db, ctx, request, "admin.user.status", "user", str(user.id), {"isActive": payload.is_active})
+    if payload.is_active is None and payload.role is None:
+        raise HTTPException(status_code=400, detail="未提供需要修改的字段")
+
+    changes: dict[str, Any] = {}
+    if payload.role is not None:
+        next_role = payload.role.strip().lower()
+        if next_role not in {"user", "admin"}:
+            raise HTTPException(status_code=400, detail="角色只能是普通用户或管理员")
+        if user.id == ctx.user.id and next_role != "admin":
+            raise HTTPException(status_code=400, detail="不能撤销当前管理员账户的管理员权限")
+        if user.role == "admin" and next_role != "admin":
+            active_admins = db.scalar(select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))) or 0
+            if active_admins <= 1:
+                raise HTTPException(status_code=400, detail="不能撤销唯一管理员的权限")
+        user.role = next_role
+        changes["role"] = next_role
+
+    if payload.is_active is not None:
+        if user.id == ctx.user.id and not payload.is_active:
+            raise HTTPException(status_code=400, detail="不能停用当前管理员账户")
+        if user.role == "admin" and not payload.is_active:
+            active_admins = db.scalar(select(func.count(User.id)).where(User.role == "admin", User.is_active.is_(True))) or 0
+            if active_admins <= 1:
+                raise HTTPException(status_code=400, detail="不能停用唯一的管理员账户")
+        user.is_active = payload.is_active
+        changes["isActive"] = payload.is_active
+        if not payload.is_active:
+            for session in db.scalars(select(AuthSession).where(AuthSession.user_id == user.id)).all():
+                db.delete(session)
+
+    _audit(db, ctx, request, "admin.user.update", "user", str(user.id), changes)
     db.commit()
     return {"user": user_public(user)}
+
+
+@router.post("/users/{user_id}/reset-password")
+def reset_user_password(
+    user_id: int,
+    payload: AdminUserResetPasswordRequest,
+    request: Request,
+    ctx: AuthContext = Depends(require_admin_csrf),
+    db: Session = Depends(get_db),
+):
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if user.id == ctx.user.id:
+        raise HTTPException(status_code=400, detail="修改当前登录管理员的密码请前往账户中心")
+    try:
+        validate_password(payload.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    user.password_hash = hash_password(payload.new_password)
+    sessions = db.scalars(select(AuthSession).where(AuthSession.user_id == user.id)).all()
+    for session in sessions:
+        db.delete(session)
+    _audit(db, ctx, request, "admin.user.reset_password", "user", str(user.id), {"email": user.email, "revokedSessions": len(sessions)})
+    db.commit()
+    return {"ok": True, "revokedSessions": len(sessions)}
 
 
 @router.get("/jobs")
@@ -282,7 +416,7 @@ def list_all_jobs(
     if query.strip():
         term = f"%{query.strip()}%"
         filters.append(or_(RecognitionJob.original_filename.ilike(term), RecognitionJob.model.ilike(term), RecognitionJob.id.ilike(term), User.email.ilike(term)))
-    base = select(RecognitionJob).join(User, User.id == RecognitionJob.user_id).where(*filters)
+    base = select(RecognitionJob).options(selectinload(RecognitionJob.user)).join(User, User.id == RecognitionJob.user_id).where(*filters)
     count_query = select(func.count(RecognitionJob.id)).join(User, User.id == RecognitionJob.user_id).where(*filters)
     total = db.scalar(count_query) or 0
     rows = db.scalars(base.order_by(RecognitionJob.created_at.desc()).offset((page - 1) * page_size).limit(page_size)).all()
@@ -310,7 +444,7 @@ def update_provider(
     provider: str,
     payload: ProviderUpdateRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_admin),
+    ctx: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ):
     if provider not in PROVIDER_CATALOG:
@@ -318,9 +452,7 @@ def update_provider(
     config = db.get(ProviderConfig, provider)
     if not config:
         raise HTTPException(status_code=404, detail="供应商配置不存在")
-    base_url = payload.base_url.strip().rstrip("/")
-    if not (base_url.startswith("https://") or base_url.startswith("http://")) or any(ch.isspace() for ch in base_url):
-        raise HTTPException(status_code=400, detail="接口地址必须是有效的 http / https URL")
+    base_url = _validate_http_url(payload.base_url)
     valid_keys = {f"{provider}:{feature['id']}:{model['id']}" for feature in PROVIDER_CATALOG[provider]["features"] for model in feature["models"]}
     disabled = sorted(set(payload.disabled_models) & valid_keys)
     config.enabled = payload.enabled
@@ -341,6 +473,8 @@ def update_provider(
         key_changed = True
     config.updated_by = ctx.user.id
     config.updated_at = utcnow()
+    if provider == "mineru":
+        invalidate_quota_cache()
     _audit(db, ctx, request, "admin.provider.update", "provider", provider, {
         "enabled": config.enabled,
         "baseUrl": base_url,
@@ -357,7 +491,7 @@ async def test_provider(
     provider: str,
     payload: TestProviderRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_admin),
+    ctx: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ):
     if provider not in PROVIDER_CATALOG:
@@ -365,7 +499,7 @@ async def test_provider(
     config = db.get(ProviderConfig, provider)
     if not config:
         raise HTTPException(status_code=404, detail="供应商配置不存在")
-    base_url = (payload.base_url or config.base_url).strip().rstrip("/")
+    base_url = _validate_http_url(payload.base_url or config.base_url)
     token = (payload.api_key or "").strip()
     if not token and config.api_key_encrypted:
         try:
@@ -400,11 +534,13 @@ async def test_provider(
 
 @router.get("/settings")
 def get_admin_settings(ctx: AuthContext = Depends(require_admin), db: Session = Depends(get_db)):
+    server_max = get_settings().max_upload_mb
     return {"settings": {
         "siteName": get_system_setting(db, "site_name", "页流 DocFlow"),
         "siteTagline": get_system_setting(db, "site_tagline", "让每一页文档，都变成可用的数据。"),
         "allowRegistration": get_system_setting(db, "allow_registration", "true").lower() == "true",
-        "maxUploadMb": int(get_system_setting(db, "max_upload_mb", "205")),
+        "maxUploadMb": int(get_system_setting(db, "max_upload_mb", str(server_max))),
+        "serverMaxUploadMb": server_max,
     }}
 
 
@@ -412,7 +548,7 @@ def get_admin_settings(ctx: AuthContext = Depends(require_admin), db: Session = 
 def update_admin_settings(
     payload: SystemSettingsRequest,
     request: Request,
-    ctx: AuthContext = Depends(require_admin),
+    ctx: AuthContext = Depends(require_admin_csrf),
     db: Session = Depends(get_db),
 ):
     if payload.max_upload_mb > get_settings().max_upload_mb:
@@ -435,12 +571,35 @@ def audit_logs(
 ):
     total = db.scalar(select(func.count(AuditLog.id))) or 0
     rows = db.scalars(select(AuditLog).order_by(AuditLog.created_at.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    actor_ids = sorted({row.actor_user_id for row in rows if row.actor_user_id is not None})
+    actors: dict[int, tuple[str, str]] = {}
+    if actor_ids:
+        for uid, email, name in db.execute(select(User.id, User.email, User.name).where(User.id.in_(actor_ids))).all():
+            actors[int(uid)] = (str(email), str(name))
+    items = []
+    for row in rows:
+        email, name = actors.get(row.actor_user_id or -1, ("", ""))
+        try:
+            detail = json.loads(row.detail_json or "{}")
+            if not isinstance(detail, dict):
+                detail = {}
+        except json.JSONDecodeError:
+            detail = {}
+        items.append({
+            "id": row.id,
+            "actorUserId": row.actor_user_id,
+            "actorEmail": email or None,
+            "actorName": name or None,
+            "action": row.action,
+            "targetType": row.target_type,
+            "targetId": row.target_id,
+            "detail": detail,
+            "ipAddress": row.ip_address,
+            "createdAt": iso_dt(row.created_at),
+        })
     return {
         "total": int(total),
         "page": page,
         "pageSize": page_size,
-        "items": [
-            {"id": row.id, "actorUserId": row.actor_user_id, "action": row.action, "targetType": row.target_type, "targetId": row.target_id, "ipAddress": row.ip_address, "createdAt": iso_dt(row.created_at)}
-            for row in rows
-        ],
+        "items": items,
     }

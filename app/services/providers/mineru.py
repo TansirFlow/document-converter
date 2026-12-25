@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -27,7 +28,7 @@ def _message(payload: Any, fallback: str) -> str:
 async def _iter_file(path: str):
     with open(path, "rb") as handle:
         while True:
-            chunk = handle.read(1024 * 1024)
+            chunk = await asyncio.to_thread(handle.read, 1024 * 1024)
             if not chunk:
                 break
             yield chunk

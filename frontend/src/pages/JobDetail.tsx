@@ -1,17 +1,82 @@
-import { useEffect, useMemo, useState } from 'react';
+import 'katex/dist/katex.min.css';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import {
-  ArrowLeft, Check, Clock3, Copy, Download, ExternalLink, FileJson2, FileText, Images, LoaderCircle, RotateCcw, Trash2, XCircle,
+  ArrowLeft, Check, Code2, Copy, Download, ExternalLink, FileJson2, FileText, Images, LoaderCircle, RotateCcw, Trash2, XCircle,
 } from 'lucide-react';
 import { jobsApi } from '../api';
-import { PageLoading, ProviderMark, ProviderName, StatusBadge, featureLabel, formatBytes, formatDate, formatDuration } from '../components/ui';
+import { PageLoading, ProviderMark, ProviderName, StatusBadge, copyText, featureLabel, formatBytes, formatDate, formatDuration } from '../components/ui';
 import type { Job, JobResult } from '../types';
 
-type Tab = 'preview' | 'pages' | 'json' | 'images';
+type Tab = 'preview' | 'source' | 'pages' | 'json' | 'images';
+
+const HTML_ENTITIES: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&apos;': "'",
+  '&nbsp;': ' ',
+};
+
+function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(?:amp|lt|gt|quot|apos|nbsp|#39);/gi, (entity) => HTML_ENTITIES[entity.toLowerCase()] ?? entity);
+}
+
+function convertSingleHtmlTable(tableInner: string): string {
+  const sanitized = tableInner.replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi, '');
+  const rows: string[][] = [];
+  const rowRegex = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRegex.exec(sanitized)) !== null) {
+    const cells: string[] = [];
+    const cellRegex = /<(?:th|td)\b([^>]*)>([\s\S]*?)<\/(?:th|td)>/gi;
+    let cellMatch: RegExpExecArray | null;
+    while ((cellMatch = cellRegex.exec(rowMatch[1])) !== null) {
+      const attrs = cellMatch[1] || '';
+      const cellHtml = cellMatch[2] || '';
+      const cleaned = cellHtml
+        .replace(/<br\s*\/?>/gi, ' ')
+        .replace(/<\/(?:p|div|li|h[1-6])>/gi, ' ')
+        .replace(/<!--[\s\S]*?-->|<\/?[a-zA-Z][^>]*>|<[!?][^>]*>/g, '');
+      const text = decodeHtmlEntities(cleaned)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .replace(/\|/g, '\\|');
+      const colspanMatch = attrs.match(/\bcolspan\s*=\s*(?:"(\d+)"|'(\d+)'|(\d+))/i);
+      const rawSpan = colspanMatch ? Number(colspanMatch[1] || colspanMatch[2] || colspanMatch[3]) : 1;
+      const colspan = Number.isFinite(rawSpan) ? Math.min(Math.max(1, rawSpan), 50) : 1;
+      cells.push(text);
+      for (let i = 1; i < colspan; i += 1) cells.push('');
+    }
+    if (cells.length > 0) rows.push(cells);
+  }
+  if (!rows.length) return '';
+  const colCount = Math.max(...rows.map((r) => r.length));
+  if (colCount === 0) return '';
+  const pad = (row: string[]) => Array.from({ length: colCount }, (_, idx) => row[idx] ?? '');
+  const header = `| ${pad(rows[0]).join(' | ')} |`;
+  const divider = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+  const body = rows.slice(1).map((row) => `| ${pad(row).join(' | ')} |`);
+  return `\n\n${[header, divider, ...body].join('\n')}\n\n`;
+}
+
+export function htmlTablesToMarkdown(md: string): string {
+  if (!md || !/<table\b/i.test(md)) return md;
+  return md.replace(
+    /(```[\s\S]*?```|~~~[\s\S]*?~~~)|<table\b[^>]*>([\s\S]*?)<\/table>/gi,
+    (_full, codeFence: string | undefined, tableInner: string | undefined) => {
+      if (codeFence) return codeFence;
+      if (!tableInner) return '';
+      return convertSingleHtmlTable(tableInner);
+    },
+  );
+}
 
 export default function JobDetailPage() {
   const { id = '' } = useParams();
@@ -23,9 +88,11 @@ export default function JobDetailPage() {
   const [tab, setTab] = useState<Tab>('preview');
   const [pageIndex, setPageIndex] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [copiedPage, setCopiedPage] = useState<number | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [exportingWord, setExportingWord] = useState(false);
 
-  const load = async (quiet = false) => {
+  const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
     try {
       const res = await jobsApi.get(id);
@@ -34,20 +101,37 @@ export default function JobDetailPage() {
         const resultData = await jobsApi.result(id);
         setResult(resultData);
       }
+      if (!quiet) setError('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : '无法读取任务');
-    } finally { if (!quiet) setLoading(false); }
-  };
+      if (!quiet) setError(err instanceof Error ? err.message : '无法读取任务');
+    } finally {
+      if (!quiet) setLoading(false);
+    }
+  }, [id]);
 
-  useEffect(() => { load(); }, [id]);
+  useEffect(() => {
+    setResult(null);
+    setError('');
+    setTab('preview');
+    setPageIndex(0);
+    setCopied(false);
+    setCopiedPage(null);
+    void load();
+  }, [id, load]);
+
   useEffect(() => {
     if (!job?.isActive) return;
-    const timer = window.setInterval(() => load(true), 2200);
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void load(true);
+    }, 2200);
     return () => window.clearInterval(timer);
-  }, [job?.isActive, id]);
+  }, [job?.isActive, id, load]);
 
   const pages = result?.pages || [];
   const currentPage = pages[Math.min(pageIndex, Math.max(0, pages.length - 1))];
+  const combinedMarkdown = useMemo(() => pages.map((p) => p.markdown).join('\n\n'), [pages]);
+  const renderedMarkdown = useMemo(() => htmlTablesToMarkdown(combinedMarkdown), [combinedMarkdown]);
   const artifactList = useMemo(() => {
     const map = new Map<string, NonNullable<typeof result>['artifacts'][number]>();
     (result?.artifacts || []).forEach((item) => map.set(item.path, item));
@@ -56,10 +140,51 @@ export default function JobDetailPage() {
 
   const copyMarkdown = async () => {
     if (!result) return;
-    await navigator.clipboard.writeText(pages.map((p) => p.markdown).join('\n\n'));
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1600);
+    const ok = await copyText(combinedMarkdown);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    }
   };
+
+  const copyCurrentPage = async () => {
+    if (!currentPage) return;
+    const ok = await copyText(currentPage.markdown || '');
+    if (ok) {
+      const idx = currentPage.index;
+      setCopiedPage(idx);
+      window.setTimeout(() => setCopiedPage((prev) => (prev === idx ? null : prev)), 1600);
+    }
+  };
+
+  const retryJob = async () => {
+    if (!job) return;
+    setActionBusy(true);
+    setError('');
+    try {
+      const res = await jobsApi.retry(job.id);
+      navigate(`/app/jobs/${res.job.id}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重新提交失败');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const exportWord = async () => {
+    if (!job) return;
+    setExportingWord(true);
+    setError('');
+    try {
+      const res = await jobsApi.exportWord(job.id);
+      setJob(res.job);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '生成 Word 失败');
+    } finally {
+      setExportingWord(false);
+    }
+  };
+
   const cancelJob = async () => {
     if (!job || !window.confirm('确认取消这个识别任务吗？供应商端可能仍会完成已提交的任务。')) return;
     setActionBusy(true);
@@ -79,8 +204,11 @@ export default function JobDetailPage() {
       <div className="job-detail__top">
         <Link to="/app/jobs" className="back-link"><ArrowLeft size={15} /> 返回任务记录</Link>
         <div className="job-detail__actions">
-          {job.isActive && <button className="button button--ghost-danger" disabled={actionBusy} onClick={cancelJob}><XCircle size={16} /> 取消任务</button>}
-          {!job.isActive && <button className="button button--ghost-danger" disabled={actionBusy} onClick={deleteJob}><Trash2 size={16} /> 删除记录</button>}
+          {job.taskType === 'recognition' && (job.status === 'failed' || job.status === 'cancelled') && (
+            <button type="button" className="button button--primary" disabled={actionBusy} onClick={() => void retryJob()}><RotateCcw size={16} /> 重新提交</button>
+          )}
+          {job.isActive && <button type="button" className="button button--ghost-danger" disabled={actionBusy} onClick={() => void cancelJob()}><XCircle size={16} /> 取消任务</button>}
+          {!job.isActive && <button type="button" className="button button--ghost-danger" disabled={actionBusy} onClick={() => void deleteJob()}><Trash2 size={16} /> 删除记录</button>}
         </div>
       </div>
 
@@ -133,6 +261,12 @@ export default function JobDetailPage() {
                 </a>
               ))}
             </div>
+            {job.taskType === 'recognition' && !job.downloads.some((d) => d.format === 'docx') && (
+              <button type="button" className="word-export-cta" disabled={exportingWord} onClick={() => void exportWord()}>
+                {exportingWord ? <LoaderCircle size={16} className="spin" /> : <FileText size={16} />}
+                {exportingWord ? '正在生成 Word…' : '生成 Word (.docx)'}
+              </button>
+            )}
             {job.inputMode === 'url' && <div className="source-url"><span>来源 URL</span><a href={job.sourceUrl || undefined} target="_blank" rel="noreferrer">{job.originalFilename || '远程文档'} <ExternalLink size={13} /></a></div>}
           </div>
         )}
@@ -162,25 +296,46 @@ export default function JobDetailPage() {
           <div className="result-toolbar">
             <div><div className="eyebrow">RECOGNITION RESULT</div><h2>识别结果</h2></div>
             <div className="result-tabs">
-              <button className={tab === 'preview' ? 'active' : ''} onClick={() => setTab('preview')}><FileText size={15} /> Markdown</button>
-              <button className={tab === 'pages' ? 'active' : ''} onClick={() => setTab('pages')}><FileJson2 size={15} /> 分页文本</button>
-              {artifactList.length > 0 && <button className={tab === 'images' ? 'active' : ''} onClick={() => setTab('images')}><Images size={15} /> 图片 {artifactList.length}</button>}
-              <button className={tab === 'json' ? 'active' : ''} onClick={() => setTab('json')}><FileJson2 size={15} /> 原始 JSON</button>
+              <button type="button" className={tab === 'preview' ? 'active' : ''} onClick={() => setTab('preview')}><FileText size={15} /> Markdown</button>
+              <button type="button" className={tab === 'source' ? 'active' : ''} onClick={() => setTab('source')}><Code2 size={15} /> Markdown 源码</button>
+              <button type="button" className={tab === 'pages' ? 'active' : ''} onClick={() => setTab('pages')}><FileJson2 size={15} /> 分页文本</button>
+              {artifactList.length > 0 && <button type="button" className={tab === 'images' ? 'active' : ''} onClick={() => setTab('images')}><Images size={15} /> 图片 {artifactList.length}</button>}
+              <button type="button" className={tab === 'json' ? 'active' : ''} onClick={() => setTab('json')}><FileJson2 size={15} /> 原始 JSON</button>
             </div>
           </div>
 
           {tab === 'preview' && (
             <div className="result-preview">
-              <div className="result-preview__bar"><span>{pages.length} 个结果页</span><button className="button button--subtle" onClick={copyMarkdown}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? '已复制' : '复制 Markdown'}</button></div>
+              <div className="result-preview__bar"><span>{pages.length} 个结果页</span><button type="button" className="button button--subtle" onClick={() => void copyMarkdown()}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? '已复制' : '复制 Markdown'}</button></div>
               <article className="markdown-body">
-                <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={{ a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" /> }}>{pages.map((p) => p.markdown).join('\n\n') || '_没有可展示的文本内容_'}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm, remarkMath]} rehypePlugins={[rehypeKatex]} components={{ a: ({ node: _node, ...props }) => <a {...props} target="_blank" rel="noreferrer" /> }}>{renderedMarkdown || '_没有可展示的文本内容_'}</ReactMarkdown>
               </article>
+            </div>
+          )}
+          {tab === 'source' && (
+            <div className="result-preview">
+              <div className="result-preview__bar"><span>{pages.length} 个结果页 · {combinedMarkdown.length} 字符</span><button type="button" className="button button--subtle" onClick={() => void copyMarkdown()}>{copied ? <Check size={15} /> : <Copy size={15} />}{copied ? '已复制' : '复制 Markdown'}</button></div>
+              <div className="source-code-view"><pre>{combinedMarkdown}</pre></div>
             </div>
           )}
           {tab === 'pages' && (
             <div className="pages-reader">
-              <div className="page-pills">{pages.map((p, idx) => <button key={p.index} className={idx === pageIndex ? 'active' : ''} onClick={() => setPageIndex(idx)}>第 {p.index} 页</button>)}</div>
-              {currentPage && <div className="page-content"><div className="page-content__head"><span>第 {currentPage.index} 页</span>{currentPage.average_score && <small>平均置信度 {(currentPage.average_score * 100).toFixed(1)}%</small>}</div><pre>{currentPage.markdown || '（本页无文本）'}</pre></div>}
+              <div className="page-pills">{pages.map((p, idx) => <button type="button" key={p.index} className={idx === pageIndex ? 'active' : ''} onClick={() => setPageIndex(idx)}>第 {p.index} 页</button>)}</div>
+              {currentPage && (
+                <div className="page-content">
+                  <div className="page-content__head">
+                    <span>第 {currentPage.index} 页</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                      {Boolean(currentPage.average_score) && <small>平均置信度 {((currentPage.average_score || 0) * 100).toFixed(1)}%</small>}
+                      <button type="button" className="button button--subtle button--small" onClick={() => void copyCurrentPage()}>
+                        {copiedPage === currentPage.index ? <Check size={13} /> : <Copy size={13} />}
+                        {copiedPage === currentPage.index ? '已复制' : '复制本页'}
+                      </button>
+                    </div>
+                  </div>
+                  <pre>{currentPage.markdown || '（本页无文本）'}</pre>
+                </div>
+              )}
             </div>
           )}
           {tab === 'json' && <div className="raw-json"><pre>{JSON.stringify(result, null, 2)}</pre></div>}

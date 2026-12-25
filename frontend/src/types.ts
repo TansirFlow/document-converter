@@ -81,6 +81,27 @@ export interface QuotaSnapshot {
   items: ProviderQuotaItem[]; cacheTtlSeconds: number; checkedAt: string;
 }
 
+export interface AuditLogItem {
+  id: number;
+  actorUserId?: number | null;
+  actorEmail?: string | null;
+  actorName?: string | null;
+  action: string;
+  targetType: string;
+  targetId: string;
+  detail?: Record<string, unknown>;
+  ipAddress: string;
+  createdAt: string;
+}
+
+export interface AdminSettings {
+  siteName: string;
+  siteTagline: string;
+  allowRegistration: boolean;
+  maxUploadMb: number;
+  serverMaxUploadMb?: number;
+}
+
 export interface PdfPageInfo {
   index: number; widthPt: number; heightPt: number; widthMm: number; heightMm: number; rotation: number;
 }

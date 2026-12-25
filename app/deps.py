@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hmac
 
 from fastapi import Depends, Header, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -53,6 +54,15 @@ def require_admin(ctx: AuthContext = Depends(get_auth_context)) -> AuthContext:
 
 
 def require_csrf(ctx: AuthContext = Depends(get_auth_context), csrf_token: str | None = Header(default=None, alias="X-CSRF-Token")) -> AuthContext:
-    if not csrf_token or csrf_token != ctx.session.csrf_token:
+    if not csrf_token or not hmac.compare_digest(csrf_token, ctx.session.csrf_token):
+        raise HTTPException(status_code=403, detail="CSRF 校验失败，请刷新页面后重试")
+    return ctx
+
+
+def require_admin_csrf(
+    ctx: AuthContext = Depends(require_admin),
+    csrf_token: str | None = Header(default=None, alias="X-CSRF-Token"),
+) -> AuthContext:
+    if not csrf_token or not hmac.compare_digest(csrf_token, ctx.session.csrf_token):
         raise HTTPException(status_code=403, detail="CSRF 校验失败，请刷新页面后重试")
     return ctx

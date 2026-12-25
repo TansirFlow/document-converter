@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
+from ..bootstrap import get_system_setting
 from ..config import get_settings
 from ..database import get_db
 from ..deps import AuthContext, client_ip, get_auth_context, require_csrf
@@ -80,16 +81,28 @@ async def _save_upload(upload: UploadFile, target: Path, max_bytes: int) -> int:
     return size
 
 
-@router.post("/inspect")
-async def inspect_uploaded_pdf(file: UploadFile = File(...), ctx: AuthContext = Depends(get_auth_context)):
+def _effective_max_upload_mb(db: Session) -> int:
     settings = get_settings()
+    try:
+        configured = int(get_system_setting(db, "max_upload_mb", str(settings.max_upload_mb)))
+    except ValueError:
+        configured = settings.max_upload_mb
+    return max(1, min(configured, settings.max_upload_mb))
+
+
+@router.post("/inspect")
+async def inspect_uploaded_pdf(
+    file: UploadFile = File(...),
+    ctx: AuthContext = Depends(require_csrf),
+    db: Session = Depends(get_db),
+):
     _cleanup_expired_previews()
     preview_id = uuid.uuid4().hex
     preview_dir = _preview_dir(preview_id)
     source_path = preview_dir / "source.pdf"
     preview_dir.mkdir(parents=True, exist_ok=True)
     try:
-        max_bytes = settings.max_upload_mb * 1024 * 1024
+        max_bytes = _effective_max_upload_mb(db) * 1024 * 1024
         size = await _save_upload(file, source_path, max_bytes)
         try:
             info = await run_in_threadpool(inspect_pdf, source_path)
@@ -196,7 +209,7 @@ async def create_pdf_job(
     input_summary: list[dict] = []
     total_size = 0
     total_pages = 0
-    max_single_bytes = settings.max_upload_mb * 1024 * 1024
+    max_single_bytes = _effective_max_upload_mb(db) * 1024 * 1024
     max_total_bytes = int(max_single_bytes * TOTAL_UPLOAD_FACTOR)
     try:
         for index, upload in enumerate(files, start=1):

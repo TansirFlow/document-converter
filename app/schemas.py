@@ -34,7 +34,12 @@ class AccountDeleteRequest(APIModel):
 
 
 class UserStatusRequest(APIModel):
-    is_active: bool
+    is_active: bool | None = None
+    role: str | None = None
+
+
+class AdminUserResetPasswordRequest(APIModel):
+    new_password: str
 
 
 class AdminUserCreateRequest(APIModel):

@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ArrowRight, Check, FileText, LockKeyhole, ScanText, Sparkles } from 'lucide-react';
 import { useAuth } from '../auth';
-import { Logo } from '../components/ui';
+import { Logo, ProviderMark } from '../components/ui';
 
 export default function LoginPage() {
   const { site, login, register } = useAuth();
@@ -41,8 +41,8 @@ export default function LoginPage() {
           <h1>{site?.siteName || '页流 DocFlow'}<br /><em>把 PDF，变成可用数据。</em></h1>
           <p className="auth-story__lead">{site?.tagline || '一个入口，连接 MinerU 与 PaddleOCR 的多模型识别能力。'}</p>
           <div className="auth-provider-row">
-            <div className="auth-provider"><span className="mini-logo mini-logo--coral">M</span><div><strong>MinerU</strong><small>精准解析 · Agent 轻量解析</small></div></div>
-            <div className="auth-provider"><span className="mini-logo mini-logo--blue">P</span><div><strong>PaddleOCR</strong><small>PP-StructureV3 · OCR · VL</small></div></div>
+            <div className="auth-provider"><ProviderMark provider="mineru" /><div><strong>MinerU</strong><small>精准解析 · Agent 轻量解析</small></div></div>
+            <div className="auth-provider"><ProviderMark provider="paddle" /><div><strong>PaddleOCR</strong><small>PP-StructureV3 · OCR · VL</small></div></div>
           </div>
           <div className="auth-features">
             <div><span><ScanText size={18} /></span><div><strong>多引擎识别</strong><p>按文档复杂度自由切换供应商与模型。</p></div></div>

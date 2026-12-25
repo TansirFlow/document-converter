@@ -10,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
 
 from .bootstrap import bootstrap_database, get_system_setting
 from .config import get_settings
@@ -57,8 +58,15 @@ def create_app() -> FastAPI:
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
         response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-        if request.url.path.startswith("/api/"):
+        if settings.cookie_secure:
+            response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        path = request.url.path
+        if path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
+        elif response.status_code == 200 and path.startswith("/assets/"):
+            response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+        elif response.status_code == 200 and (path.startswith("/brands/") or path == "/favicon.svg"):
+            response.headers.setdefault("Cache-Control", "public, max-age=86400")
         return response
 
     @app.exception_handler(HTTPException)
@@ -77,6 +85,14 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health():
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+        except Exception:
+            logger.exception("health check database probe failed")
+            return JSONResponse(status_code=503, content={"ok": False, "service": "docflow", "status": "unhealthy"})
+        finally:
+            db.close()
         return {"ok": True, "service": "docflow", "status": "healthy"}
 
     @app.get("/api/site")
@@ -115,7 +131,7 @@ def create_app() -> FastAPI:
             candidate = (dist / full_path).resolve()
             if candidate.is_relative_to(dist.resolve()) and candidate.is_file():
                 return FileResponse(candidate)
-            return FileResponse(dist / "index.html")
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 

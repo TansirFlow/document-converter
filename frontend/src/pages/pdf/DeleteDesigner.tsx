@@ -21,6 +21,7 @@ export default function DeleteDesigner({ info, onConfig }: { info: PdfInspectRes
         <div className="segment-result segment-result--danger"><strong>{total - selected.length}</strong><span>页将被保留</span></div>
       </div>
       <div className="selection-status selection-status--danger"><span>已标记 <strong>{selected.length}</strong> 页待删除</span><em>红色叉号的页面会被移除，其余页面保持原始顺序。点击已标记页面可取消删除。</em></div>
+      {total <= 1 && <div className="notice notice--warning">当前 PDF 仅有 1 页，至少需要保留 1 页，因此无法执行删除页面操作。</div>}
       <div className="page-select-grid">
         {visiblePages.map((page, index) => { const active = selectedSet.has(page.index); return (
           <button key={page.index} className={`page-select-card delete-card ${active ? 'marked' : ''}`} onClick={() => toggle(page.index)}>

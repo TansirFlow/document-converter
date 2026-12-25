@@ -24,6 +24,7 @@ def _env_int(name: str, default: int) -> int:
 class Settings:
     app_name: str
     app_env: str
+    app_timezone: str
     app_secret_key: str
     data_dir: Path
     database_url: str
@@ -74,6 +75,7 @@ def build_settings() -> Settings:
     return Settings(
         app_name=os.getenv("APP_NAME", "页流 DocFlow").strip() or "页流 DocFlow",
         app_env=app_env,
+        app_timezone=os.getenv("APP_TIMEZONE", "Asia/Shanghai").strip() or "Asia/Shanghai",
         app_secret_key=secret,
         data_dir=data_dir,
         database_url=db_url,

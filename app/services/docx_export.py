@@ -12,6 +12,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from PIL import Image
 
 INLINE_TOKEN_RE = re.compile(
     r"(!\[[^\]]*\]\([^)]+\)|\[[^\]]+\]\([^)]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|"
@@ -38,14 +39,14 @@ def _set_east_asia_font(style: Any, family: str) -> None:
     rfonts.set(qn("w:eastAsia"), family)
 
 
-def _configure_document(doc: Document, title: str | None) -> None:
+def _configure_document(doc: Document, title: str | None) -> float:
     section = doc.sections[0]
     section.top_margin = Inches(0.78)
     section.bottom_margin = Inches(0.78)
     section.left_margin = Inches(0.82)
     section.right_margin = Inches(0.82)
     usable_width = section.page_width.inches - section.left_margin.inches - section.right_margin.inches
-    _configure_document.max_image_width = max(1.5, min(MAX_IMAGE_WIDTH_INCHES, usable_width))
+    max_image_width = max(1.5, min(MAX_IMAGE_WIDTH_INCHES, usable_width))
 
     styles = doc.styles
     normal = styles["Normal"]
@@ -78,6 +79,7 @@ def _configure_document(doc: Document, title: str | None) -> None:
 
     if title:
         doc.core_properties.title = title
+    return max_image_width
 
 
 def _shade_paragraph(paragraph: Any, fill: str) -> None:
@@ -124,6 +126,8 @@ def _add_hyperlink(paragraph: Any, text: str, url: str) -> None:
 
 
 def _resolve_local_image(source: str, assets_dir: Path | None, job_id: str | None) -> Path | None:
+    if not assets_dir:
+        return None
     raw = unquote(html.unescape(source.strip().strip("<>")))
     raw = raw.split("#", 1)[0].split("?", 1)[0].strip()
     if not raw or raw.startswith(("http://", "https://", "//", "data:")):
@@ -135,27 +139,41 @@ def _resolve_local_image(source: str, assets_dir: Path | None, job_id: str | Non
         elif raw.startswith(("api/jobs/", "/api/jobs/")):
             return None
     normalized = posixpath.normpath(raw.replace("\\", "/")).lstrip("/")
-    if not normalized or normalized.startswith("../"):
+    if not normalized or normalized.startswith("../") or ".." in normalized.split("/"):
         return None
-    bases: list[Path] = []
-    if assets_dir:
-        bases.append(assets_dir / normalized)
-        bases.append(assets_dir.parent / normalized)
-    bases.append(Path(normalized))
-    for candidate in bases:
+    try:
+        assets_root = assets_dir.resolve()
+    except OSError:
+        return None
+    for candidate in (assets_root / normalized,):
         try:
             resolved = candidate.resolve()
         except OSError:
             continue
-        if resolved.is_file():
+        if resolved.is_relative_to(assets_root) and resolved.is_file():
             return resolved
     return None
 
 
 def _add_picture_run(paragraph: Any, image_path: Path, alt: str, max_width: float) -> bool:
     try:
+        target_width = max_width
+        max_height = 7.5
+        try:
+            with Image.open(image_path) as img:
+                px_w, px_h = img.size
+                dpi_raw = img.info.get("dpi")
+                dpi_x = float(dpi_raw[0]) if isinstance(dpi_raw, tuple) and dpi_raw and float(dpi_raw[0]) >= 36 else 96.0
+                dpi_y = float(dpi_raw[1]) if isinstance(dpi_raw, tuple) and len(dpi_raw) > 1 and float(dpi_raw[1]) >= 36 else dpi_x
+                if px_w > 0 and px_h > 0:
+                    natural_w = px_w / dpi_x
+                    natural_h = px_h / dpi_y
+                    scale = min(1.0, max_width / natural_w, max_height / natural_h)
+                    target_width = max(0.35, natural_w * scale)
+        except Exception:
+            target_width = max_width
         run = paragraph.add_run()
-        run.add_picture(str(image_path), width=Inches(max_width))
+        run.add_picture(str(image_path), width=Inches(target_width))
         return True
     except Exception:
         return False
@@ -291,8 +309,7 @@ def generate_docx(markdown: str, destination: Path, *, assets_dir: Path | None =
                   job_id: str | None = None, title: str | None = None) -> Path:
     destination.parent.mkdir(parents=True, exist_ok=True)
     doc = Document()
-    _configure_document(doc, title)
-    max_width = float(getattr(_configure_document, "max_image_width", 6.0))
+    max_width = _configure_document(doc, title)
     lines = markdown.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     index = 0
     while index < len(lines):
